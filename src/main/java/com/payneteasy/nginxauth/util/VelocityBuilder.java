@@ -16,6 +16,8 @@ public class VelocityBuilder {
         Properties p = new Properties();
         p.setProperty("resource.loaders", "class");
         p.setProperty("resource.loader.class.class", "org.apache.velocity.runtime.resource.loader.ClasspathResourceLoader");
+        // Velocity 2.5 enables deprecation warnings by default; the engine is created per request, so they would flood the log
+        p.setProperty("runtime.deprecation.warn", "false");
 
         theEngine = new VelocityEngine(p);
 
