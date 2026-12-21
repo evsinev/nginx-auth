@@ -71,7 +71,7 @@
         <dependency>
             <groupId>org.apache.velocity</groupId>
             <artifactId>velocity-engine-core</artifactId>
-            <version>2.4.1</version>
+            <version>2.5</version>
         </dependency>
 
         <dependency>
@@ -86,7 +86,7 @@
             <version>1.15.0</version>
         </dependency>
 
-        <!-- Velocity 2.4.1 still pulls 3.17.0 (CVE-2025-48924 / GHSA-j288-q9x7-2f5v) -->
+        <!-- pinned explicitly: Velocity 2.4.1 pulled 3.17.0 (CVE-2025-48924 / GHSA-j288-q9x7-2f5v), 2.5 brings 3.20.0 -->
         <dependency>
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-lang3</artifactId>
