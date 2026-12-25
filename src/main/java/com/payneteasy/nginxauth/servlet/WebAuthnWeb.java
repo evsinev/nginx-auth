@@ -44,16 +44,16 @@ final class WebAuthnWeb {
         return app;
     }
 
-    /** Existing browser state or a new one with a fresh binding cookie. Empty when the store is full. */
-    Optional<BrowserState> ensureBinding(HttpServletRequest aRequest, HttpServletResponse aResponse) {
+    /** Existing browser state or a new one with a fresh binding cookie. */
+    BrowserState ensureBinding(HttpServletRequest aRequest, HttpServletResponse aResponse) {
         CookiesManager cookies = new CookiesManager(aRequest, aResponse);
         String current = cookies.getCookieValue(BrowserStateStore.COOKIE_NAME);
         Optional<BrowserState> existing = webauthn.states().get(current);
         if (existing.isPresent()) {
-            return existing;
+            return existing.get();
         }
-        Optional<BrowserState> created = webauthn.states().getOrCreate(null);
-        created.ifPresent(state -> cookies.addBinding(BrowserStateStore.COOKIE_NAME, state.binding(), AUTH_URL));
+        BrowserState created = webauthn.states().getOrCreate(null);
+        cookies.addBinding(BrowserStateStore.COOKIE_NAME, created.binding());
         return created;
     }
 

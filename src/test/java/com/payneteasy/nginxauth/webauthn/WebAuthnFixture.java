@@ -67,7 +67,7 @@ public final class WebAuthnFixture {
     }
 
     public BrowserState browser() {
-        return states.getOrCreate(null).orElseThrow();
+        return states.getOrCreate(null);
     }
 
     public BrowserState ldapLogin(String aUid, List<String> aGroups, String aPolicyId) {

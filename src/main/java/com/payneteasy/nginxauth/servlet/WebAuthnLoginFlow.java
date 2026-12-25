@@ -56,6 +56,9 @@ final class WebAuthnLoginFlow {
     }
 
     void handle(HttpServletRequest aRequest, HttpServletResponse aResponse, boolean aChangePassword) throws IOException {
+        // before anything that may wait: a logout or a reset after this point makes this request unable to publish
+        long startSequence = webauthn.service().nextLoginSequence();
+        long loginSequence = startSequence;
         HttpRequestUtil.logDebug(aRequest);
 
         Optional<String> origin = web.postOrigin(aRequest);
@@ -66,12 +69,10 @@ final class WebAuthnLoginFlow {
         }
         Optional<BrowserState> stateOpt = web.existingBinding(aRequest);
         if (stateOpt.isEmpty()) {
-            BrowserState fresh = web.ensureBinding(aRequest, aResponse).orElse(null);
-            web.loginForm(aResponse, fresh, backFromParameter(aRequest), null, null, fresh == null ? "Service busy" : "Your login page has expired. Please try again.");
+            web.loginForm(aResponse, web.ensureBinding(aRequest, aResponse), backFromParameter(aRequest), null, null, "Your login page has expired. Please try again.");
             return;
         }
         BrowserState state = stateOpt.get();
-        long generation = state.generation();
         if (!web.checkCsrf(state, aRequest.getParameter(WebAuthnWeb.CSRF_PARAM))) {
             Audit.log("csrf_rejected", "reason", "token", "path", aRequest.getRequestURI(), "ip", HttpRequestUtil.clientIp(aRequest));
             web.loginForm(aResponse, state, backFromParameter(aRequest), null, null, "Your login page has expired. Please try again.");
@@ -118,6 +119,9 @@ final class WebAuthnLoginFlow {
         }
         boolean codeProvided = app.otpEnabled() && StringUtils.hasText(otp);
 
+        // read before any bind: a password change after this point makes this request unable to publish
+        long loginGeneration = webauthn.service().loginGeneration(username);
+
         // spellings LDAP treats as one login share the failure counter; the TOTP secret is looked up by the
         // exact name only (a different spelling simply fails the code check, it never selects another secret)
         RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, LoginNames.normalize(username));
@@ -128,9 +132,6 @@ final class WebAuthnLoginFlow {
             return;
         }
 
-        // read before any bind: a password change after this point makes this request unable to publish
-        long loginGeneration = webauthn.service().loginGeneration(username);
-        long loginSequence = webauthn.service().nextLoginSequence();
         LdapPrincipal principal;
         boolean totpVerified = false;
         try {
@@ -150,8 +151,9 @@ final class WebAuthnLoginFlow {
                     app.authService().authenticate(username, password, false);
                 }
                 if (codeProvided) {
-                    if (!app.otpService().checkCode(username, parseCode(otp))) {
-                        throw new AuthenticationException("Authentication failed");
+                    if (!checkCode(username, otp)) {
+                        codeFailed(aResponse, true, attempt, state, back, contextId, username);
+                        return;
                     }
                     totpVerified = true;
                 } else if (app.otpEnabled() && !hasSecurityKeys(knownUid)) {
@@ -181,6 +183,10 @@ final class WebAuthnLoginFlow {
                     // the uid was not readable before the change: end what other spellings of the login published
                     webauthn.service().revokeUserAfterPasswordChange(principal.getCanonicalUid());
                     loginSequence = webauthn.service().nextLoginSequence();
+                }
+                if (webauthn.service().wasResetSince(principal.getCanonicalUid(), startSequence)) {
+                    web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
+                    return;
                 }
 
             } else {
@@ -225,18 +231,16 @@ final class WebAuthnLoginFlow {
                 form(aResponse, false, state, back, contextId, username, "Access denied by policy");
             }
             case TOTP -> {
-                if (!totpVerified && !app.otpService().checkCode(username, parseCode(otp))) {
-                    attempt.failed();
-                    LOG.warn("User {} OTP verification failed", username);
-                    form(aResponse, aChangePassword, state, back, contextId, username, "Authentication failed");
+                if (!totpVerified && !checkCode(username, otp)) {
+                    codeFailed(aResponse, aChangePassword, attempt, state, back, contextId, username);
                     return;
                 }
                 attempt.succeeded();
-                issue(aRequest, aResponse, state, generation, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_TOTP, back, policyId);
+                issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_TOTP, back, policyId);
             }
             case LDAP_ONLY -> {
                 attempt.succeeded();
-                issue(aRequest, aResponse, state, generation, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_ONLY, back, policyId);
+                issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_ONLY, back, policyId);
             }
             case CODE_REQUIRED -> {
                 attempt.succeeded();
@@ -245,7 +249,7 @@ final class WebAuthnLoginFlow {
             }
             case WEBAUTHN, RECOVERY -> {
                 attempt.succeeded();
-                if (!webauthn.service().beginPreAuth(state, generation, PreAuth.create(principal, policyId, back, loginGeneration, loginSequence))) {
+                if (!webauthn.service().beginPreAuth(state, startSequence, PreAuth.create(principal, policyId, back, loginGeneration, loginSequence))) {
                     web.loginForm(aResponse, state, back, contextId, null, "Your login was interrupted. Please log in again.");
                     return;
                 }
@@ -279,6 +283,13 @@ final class WebAuthnLoginFlow {
         }
     }
 
+    private void codeFailed(HttpServletResponse aResponse, boolean aChangePassword, RateLimiter.Attempt aAttempt, BrowserState aState,
+                            String aBack, String aContextId, String aUsername) throws IOException {
+        aAttempt.codeFailed();
+        LOG.warn("User {} OTP verification failed", aUsername);
+        form(aResponse, aChangePassword, aState, aBack, aContextId, aUsername, "Authentication failed");
+    }
+
     private boolean hasSecurityKeys(String aUid) {
         return aUid != null && webauthn.service().isUsableFor(aUid)
                 && webauthn.repository().find(aUid).map(record -> !record.credentials().isEmpty()).orElse(false);
@@ -295,6 +306,23 @@ final class WebAuthnLoginFlow {
             return "New passwords do not match";
         }
         return null;
+    }
+
+    /**
+     * The password counter is cleared by every successful bind, so codes have their own: otherwise a login with
+     * an empty code between two guesses would make guessing unlimited for whoever knows the password.
+     */
+    private boolean checkCode(String aUsername, String aCode) {
+        String key = LoginNames.normalize(aUsername);
+        if (!RateLimiter.getInstance().beginCode(key)) {
+            LOG.warn("Verification code throttled [user:{}]", aUsername);
+            return false;
+        }
+        if (!app.otpService().checkCode(aUsername, parseCode(aCode))) {
+            return false;
+        }
+        RateLimiter.getInstance().codeAccepted(key);
+        return true;
     }
 
     private static long parseCode(String aCode) {

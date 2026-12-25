@@ -255,6 +255,59 @@ public class FileCredentialRepositoryTest {
     }
 
     @Test
+    public void unknownStateOfTheFileKeepsTheKeysAndStopsChanges() throws Exception {
+        for (boolean unreadable : new boolean[]{true, false}) {
+            Path store = dir.resolveSibling("store-" + unreadable);
+            FailingOps ops = new FailingOps();
+            FileCredentialRepository repository = FileCredentialRepository.open(store, ops, new UserLocks());
+            save(repository, UserRecord.empty("alice", "aGFuZGxl").withCredential(credential("Y3JlZDE")));
+            ops.beforeMove = () -> {
+                if (unreadable) {
+                    Files.setPosixFilePermissions(store, PosixFilePermissions.fromString("---------"));
+                } else {
+                    Files.delete(store.resolve("alice.json"));
+                }
+                throw new IOException("I/O error");
+            };
+            try {
+                save(repository, repository.find("alice").orElseThrow().withoutCredentials());
+                fail();
+            } catch (StorageException expected) {
+                // ok
+            } finally {
+                Files.setPosixFilePermissions(store, PosixFilePermissions.fromString("rwx------"));
+            }
+            assertTrue(repository.isFailed());
+            assertEquals(1, repository.find("alice").orElseThrow().credentials().size());
+            assertEquals(Optional.of("alice"), repository.ownerOfCredential("Y3JlZDE"));
+        }
+    }
+
+    @Test
+    public void failedFirstSaveLeavesNoRecord() throws Exception {
+        FailingOps ops = new FailingOps();
+        FileCredentialRepository repository = FileCredentialRepository.open(dir, ops, new UserLocks());
+        ops.beforeMove = () -> {
+            throw new IOException("I/O error");
+        };
+        try {
+            save(repository, UserRecord.empty("alice", "aGFuZGxl"));
+            fail();
+        } catch (StorageException expected) {
+            // ok
+        }
+        assertFalse(repository.find("alice").isPresent());
+        assertFalse(repository.isFailed());
+        ops.beforeMove = null;
+        save(repository, UserRecord.empty("alice", "aGFuZGxl"));
+        assertTrue(repository.find("alice").isPresent());
+    }
+
+    private interface IoAction {
+        void run() throws IOException;
+    }
+
+    @Test
     public void directoryFsyncFailureFailsOperationAndStopsChanges() throws Exception {
         FailingOps ops = new FailingOps();
         FileCredentialRepository repository = FileCredentialRepository.open(dir, ops, new UserLocks());
@@ -332,6 +385,7 @@ public class FileCredentialRepositoryTest {
         volatile boolean failWrite;
         volatile boolean failRenameAfterMove;
         volatile boolean failDirSync;
+        volatile IoAction beforeMove;
 
         @Override
         public void writeAndSync(Path aFile, byte[] aData) throws IOException {
@@ -343,6 +397,9 @@ public class FileCredentialRepositoryTest {
 
         @Override
         public void atomicMove(Path aFrom, Path aTo) throws IOException {
+            if (beforeMove != null) {
+                beforeMove.run();
+            }
             delegate.atomicMove(aFrom, aTo);
             if (failRenameAfterMove) {
                 throw new IOException("rename reported failure");

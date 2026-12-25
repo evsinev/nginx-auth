@@ -38,6 +38,8 @@ final class TestServer implements AutoCloseable {
     final Map<String, Boolean>      mustChange   = new ConcurrentHashMap<>();
     final Map<String, Boolean>      totpUsers    = new ConcurrentHashMap<>();
     volatile boolean                failPrincipalAfterChange;
+    /** runs inside every bind, before its answer: what happens while a login waits for LDAP */
+    volatile java.util.function.Consumer<String> onBind = password -> { };
     /** login name → canonical uid when they differ */
     final Map<String, String>       uids         = new ConcurrentHashMap<>();
 
@@ -67,6 +69,10 @@ final class TestServer implements AutoCloseable {
         }
         app = new AppContext(aOtpEnabled, new FakeAuth(), new FakeOtp(), tokens, NonceManagerImpl.getInstance(), webauthn);
         server = WebServer.createServer(app, 0);
+        for (Connector connector : server.getConnectors()) {
+            // with a wildcard address port 0 may give a port another program already has on 127.0.0.1
+            ((ServerConnector) connector).setHost("127.0.0.1");
+        }
         server.start();
         int main = -1;
         int admin = -1;
@@ -108,6 +114,7 @@ final class TestServer implements AutoCloseable {
     private final class FakeAuth implements IAuthService {
 
         private void check(String aUsername, String aPassword) throws AuthenticationException {
+            onBind.accept(aPassword);
             if (aPassword == null || !aPassword.equals(passwords.get(entry(aUsername)))) {
                 throw new AuthenticationException("Authentication failed");
             }

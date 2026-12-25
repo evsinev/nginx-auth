@@ -56,14 +56,14 @@ public class CookiesManager {
     }
 
     /**
-     * Browser binding cookie: always Secure, SameSite=Strict, scoped to the auth path.
+     * Browser binding cookie: Secure, no Domain and Path=/, as its {@code __Host-} prefix requires; SameSite=Strict.
      */
-    public void addBinding(String aKey, String aValue, String aPath) {
+    public void addBinding(String aKey, String aValue) {
         Cookie cookie = new Cookie(aKey, aValue);
         cookie.setHttpOnly(true);
         cookie.setSecure(true);
         cookie.setAttribute("SameSite", "Strict");
-        cookie.setPath(aPath);
+        cookie.setPath("/");
         cookie.setMaxAge(-1);
         theResponse.addCookie(cookie);
     }

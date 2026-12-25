@@ -50,6 +50,8 @@ This service provides a secure way to protect your nginx-hosted web applications
         proxy_set_header Host              $host:$server_port;
         proxy_set_header x-Forwarded-proto $scheme;
         proxy_set_header X-Real-IP         $remote_addr;
+        # WebAuthn mode: the policy id of this location. Without this line the client chooses it, "none" included
+        proxy_set_header X-Policy-Id       "srvlog";
         proxy_pass http://127.0.0.1:9091;
     }
     
@@ -67,7 +69,8 @@ This service provides a secure way to protect your nginx-hosted web applications
 
 ### nginx using auth_request
 
-`back` must be a relative path on the same host. An external auth domain is not supported.
+`back` must be a relative path on the same host. An external auth domain is not supported. This example is for
+`WEBAUTHN_ENABLED=false`; with WebAuthn use [login context and policy id](#nginx-with-login-context-and-policy-id).
 
 ```nginx configuration
     location /auth {
@@ -78,18 +81,22 @@ This service provides a secure way to protect your nginx-hosted web applications
     }
 
     location /srvlog {
-        proxy_set_header Host              $host:$server_port;
-        proxy_set_header x-Forwarded-proto $scheme;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_pass http://127.0.0.1:9091;
+        auth_request /nginx-auth-request-check;
+        error_page   401 = @login;
+        proxy_pass   http://backend;
+    }
 
-        auth_request            http://127.0.0.1:9091/auth/nginx-auth-request-check;
+    location = /nginx-auth-request-check {
+        internal;
         proxy_pass_request_body off;
-        error_page              401 @error401;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Real-IP      $remote_addr;
+        proxy_pass http://127.0.0.1:9091/auth/nginx-auth-request-check;
     }
     
-    location @error401 {
-      # In place of a 401 error, we rewrite to a 302 that shows the login page
+    location @login {
+      # In place of a 401 error, a 302 that shows the login page. Not $uri: it is decoded, so %0d%0a in the
+      # path would become line breaks in the Location header
       return 302 /auth?back=$request_uri;
     }
 ```
@@ -149,7 +156,7 @@ Coordination rule:
 - `LOGIN_MAX_FAILURES < pwdMaxFailure`
 - `LOGIN_LOCKOUT_SECONDS >= pwdFailureCountInterval`
 
-When both hold, nginx-auth cannot drive the LDAP counter to lockout. Failures are counted per username across all IPs; a successful bind clears that username counter (same as LDAP `pwdFailureTime`). `LOGIN_IP_MAX_FAILURES` is stuffing protection and is not part of this math.
+When both hold, nginx-auth cannot drive the LDAP counter to lockout. Failures are counted per username across all IPs; a successful bind clears that username counter (same as LDAP `pwdFailureTime`). With `WEBAUTHN_ENABLED=true` TOTP codes have a counter of their own with the same `LOGIN_MAX_FAILURES` and `LOGIN_LOCKOUT_SECONDS`: a successful bind does not clear it, only a right code does, so knowing the password does not make guessing the code unlimited. `LOGIN_IP_MAX_FAILURES` is stuffing protection and is not part of this math.
 
 A throttled request is rejected immediately. A wrong password still waits for the LDAP round-trip, so response time can show that the limiter fired. The form body and HTTP status stay `Authentication failed`.
 
@@ -248,7 +255,8 @@ location /auth {
 }
 ```
 
-nginx **must** overwrite `X-Policy-Id`. When the policy file has a `locations` section, a missing or unknown
+nginx **must** overwrite `X-Policy-Id` in every location that reaches nginx-auth, those with `X-Accel-Redirect`
+included: nginx-auth cannot tell the value set by nginx from the one sent by the client. When the policy file has a `locations` section, a missing or unknown
 policy id in `auth_request` is answered with 403 (configuration error), never with a fallback. `none` is a
 built-in id for "group policy only". The session is checked against the policy on every request, so a valid
 `AUTH_TOKEN` is not enough by itself: an `LDAP_TOTP` session in a location that requires WebAuthn gets 401 and
@@ -302,14 +310,18 @@ java -jar nginx-auth.jar admin reset alice --grant
 ```
 
 `reset` deletes all keys (the user handle is kept), revokes the old grant, ends all sessions and pending logins
-of the user and optionally issues a new grant. The secret is printed once and never stored or logged.
+of the user and optionally issues a new grant. The secret is printed once and never stored or logged. The API
+answers 400 and changes nothing if a request has an unknown field or a value of a wrong type.
 
 ### Storage
 
 `<WEBAUTHN_STORAGE_DIR>/<uid>.json`, one file per user, written atomically (temp → fsync → rename → fsync of
 the directory). The directory must be `0700` and files `0600`; symlinks, malformed files and duplicate
 credential IDs stop the service at startup. Only one nginx-auth process may use a directory. Sessions,
-pending logins and login contexts are in memory and are lost on restart.
+pending logins and login contexts are in memory and are lost on restart. If a write fails and the state of
+the file on disk cannot be established, the service keeps the known keys and, until restart, refuses to change them and
+refuses every login except, where the policy does not require WebAuthn, password + TOTP and logins of users whose
+`uid` is not valid for a key file name (they cannot have keys).
 
 ### Audit
 
@@ -331,6 +343,8 @@ logged.
 - TOTP secrets in `OTP_SECRETS_FILE` are looked up by the exact typed username. As specified, the second factor is asked after the change, so someone
   who knows the password of a WebAuthn-only user can change it (like any LDAP client could) and lock the user
   out; they still get no session.
+- The pending login is bound to the cookie `__Host-AUTH_BINDING` (`Secure`, `Path=/`, no `Domain`): other hosts
+  under the same parent domain cannot set it. HTTPS is required.
 - With `WEBAUTHN_COUNTER_POLICY=reject` a non-increasing signature counter blocks the login.
 - `/nginx-auth/api/check-*` does not do WebAuthn and does not issue sessions.
 
@@ -356,7 +370,7 @@ logged.
 | LOGIN_IP_MAX_FAILURES      | 20                         | Failed attempts from one IP before throttle (no delay) |
 | LOGIN_DELAYS_SECONDS       | 0,2                        | Delay in seconds before the n-th credential attempt |
 | LOGIN_LOCKOUT_SECONDS      | 300                        | Once throttled, at most one bind per this interval |
-| LOGIN_FAILURE_WINDOW_SECONDS | 900                      | Idle TTL for a limiter bucket    |
+| LOGIN_FAILURE_WINDOW_SECONDS | 900                      | Idle TTL for a limiter bucket, at least `LOGIN_LOCKOUT_SECONDS` |
 | LOGIN_MAX_CONCURRENT_DELAYS | 32                        | Cap on requests sleeping in a delay |
 | CLIENT_IP_HEADER           | X-Real-IP                  | Client IP for limiter; skipped if absent. nginx must overwrite it |
 | LDAP_UID_ATTRIBUTE         | uid                        | Canonical user id read after bind |

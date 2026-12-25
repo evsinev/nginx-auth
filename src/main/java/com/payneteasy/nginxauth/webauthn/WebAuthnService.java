@@ -104,6 +104,7 @@ public final class WebAuthnService {
      */
     private final java.util.concurrent.atomic.AtomicLong loginSequence = new java.util.concurrent.atomic.AtomicLong();
     private final ConcurrentHashMap<String, Long>  uidRevokedAt     = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long>  uidResetAt       = new ConcurrentHashMap<>();
 
     /** Test hook: runs inside lock(uid) right before a ceremony result is committed. */
     volatile Runnable beforeCommitHook = () -> { };
@@ -644,7 +645,11 @@ public final class WebAuthnService {
         Optional<Session> session = tokens.peekSession(aSessionToken);
         Runnable revoke = () -> {
             synchronized (aState) {
-                states.nextGeneration(aState);
+                if (session.isPresent()) {
+                    // the mark must outlive this request; only for a real session, or anonymous logouts would fill the store
+                    states.markPending(aState);
+                }
+                states.loggedOut(aState, loginSequence.incrementAndGet());
                 tokens.invalidateToken(aSessionToken);
                 tokens.invalidateByBrowserBinding(aState.binding());
                 states.clearPreAuth(aState, null);
@@ -669,7 +674,7 @@ public final class WebAuthnService {
     public Optional<String> issueSession(BrowserState aState, long aGeneration, Session aSession) {
         return repository.locks().withLock(aSession.getCanonicalUid(), () -> {
             synchronized (aState) {
-                if (aState.generation() != aGeneration || !uidAllows(aSession.getCanonicalUid(), aSession.getLoginSequence())) {
+                if (aState.generation() > aGeneration || !uidAllows(aSession.getCanonicalUid(), aSession.getLoginSequence())) {
                     return Optional.<String>empty();
                 }
                 return Optional.ofNullable(loginRevocations.publishIf(aSession.getLoginName(), aSession.getLoginGeneration(), () -> {
@@ -704,8 +709,20 @@ public final class WebAuthnService {
     }
 
     /** Must be called under lock(uid). */
-    private void markUidRevoked(String aUid) {
-        uidRevokedAt.put(aUid, loginSequence.incrementAndGet());
+    private long markUidRevoked(String aUid) {
+        long revokedAt = loginSequence.incrementAndGet();
+        uidRevokedAt.put(aUid, revokedAt);
+        return revokedAt;
+    }
+
+    /**
+     * For the request that changed the password: it takes a new number after revoking the others, which would
+     * also carry it over an administrator's reset. To be called after taking the new number, with the one the
+     * request started with.
+     */
+    public boolean wasResetSince(String aUid, long aLoginSequence) {
+        Long resetAt = uidResetAt.get(aUid);
+        return resetAt != null && resetAt > aLoginSequence;
     }
 
     private boolean uidAllows(String aUid, long aLoginSequence) {
@@ -722,7 +739,7 @@ public final class WebAuthnService {
     public boolean beginPreAuth(BrowserState aState, long aGeneration, PreAuth aPreAuth) {
         return repository.locks().withLock(aPreAuth.uid(), () -> {
             synchronized (aState) {
-                if (aState.generation() != aGeneration || !uidAllows(aPreAuth.uid(), aPreAuth.loginSequence())) {
+                if (aState.generation() > aGeneration || !uidAllows(aPreAuth.uid(), aPreAuth.loginSequence())) {
                     return false;
                 }
                 return Boolean.TRUE.equals(loginRevocations.publishIf(aPreAuth.loginName(), aPreAuth.loginGeneration(), () -> {
@@ -767,7 +784,7 @@ public final class WebAuthnService {
      * Deletes all credentials (the user handle is kept), revokes the old grant, sessions, transactions and
      * pre-authentications, optionally issues a new grant. Returns the new secret, shown once.
      */
-    public Optional<String> adminReset(String aUid, GrantSpec aGrant) throws WebAuthnException {
+    public Optional<String> adminReset(String aUid, GrantSpec aGrant, String aIssuedBy) throws WebAuthnException {
         requireUsable(aUid);
         return repository.locks().withLock(aUid, () -> {
             Optional<UserRecord> existing = repository.find(aUid);
@@ -789,10 +806,12 @@ public final class WebAuthnService {
                 }
             }
             resetEpochs.merge(aUid, 1L, Long::sum);
+            // a login still waiting for LDAP must not publish its result after the reset
+            uidResetAt.put(aUid, markUidRevoked(aUid));
             tokens.invalidateUser(aUid);
             transactions.cancelForUser(aUid);
             states.clearPreAuthForUser(aUid);
-            Audit.log("reset", "uid", aUid, "grant", Boolean.toString(aGrant != null), "issuedBy", aGrant == null ? null : aGrant.issuedBy());
+            Audit.log("reset", "uid", aUid, "grant", Boolean.toString(aGrant != null), "issuedBy", aIssuedBy);
             return Optional.ofNullable(secret);
         });
     }

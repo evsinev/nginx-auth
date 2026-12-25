@@ -31,8 +31,8 @@ public class LogoutServlet extends HttpServlet {
         if (web != null) {
             // state change only by POST with CSRF; GET shows the confirmation form
             HttpRequestUtil.logDebug(aRequest);
-            Optional<BrowserState> state = web.ensureBinding(aRequest, aResponse);
-            VelocityBuilder velocity = web.page(state.orElse(null));
+            BrowserState state = web.ensureBinding(aRequest, aResponse);
+            VelocityBuilder velocity = web.page(state);
             web.render(aResponse, velocity, "/pages/logout-confirm.vm");
             return;
         }

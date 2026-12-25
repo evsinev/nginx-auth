@@ -5,6 +5,8 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -94,24 +96,71 @@ public class WebAuthnConfigTest {
     public void storesAndStateCaps() {
         java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000L);
         LoginContextStore contexts = new LoginContextStore(100L, 2, now::get);
-        String c1 = contexts.create("admin", "/a", "https://app1.example.com").orElseThrow();
-        contexts.create("admin", "/b", "https://app1.example.com").orElseThrow();
-        assertFalse(contexts.create("admin", "/c", "https://app1.example.com").isPresent());
+        String c1 = contexts.create("admin", "/a", "https://app1.example.com");
         assertFalse(contexts.claim(c1, "b1", "https://app2.example.com").isPresent());
         assertTrue(contexts.claim(c1, "b1", "https://app1.example.com").isPresent());
         assertTrue(contexts.claim(c1, "b1", "https://app1.example.com").isPresent());
         assertFalse(contexts.claim(c1, "b2", "https://app1.example.com").isPresent());
-        now.addAndGet(200L);
+        // the signed id of the claimed context is worth the same as the stored one, for this browser only
+        LoginContextStore.LoginContext claimed = contexts.claim(c1, "b1", "https://app1.example.com").orElseThrow();
+        String signed = claimed.contextId();
+        assertEquals(claimed, contexts.claim(signed, "b1", "https://app1.example.com").orElseThrow());
+        assertFalse(contexts.claim(signed, "b2", "https://app1.example.com").isPresent());
+        assertFalse(contexts.claim(signed, "b1", "https://app2.example.com").isPresent());
+        assertFalse(contexts.claim("A" + signed, "b1", "https://app1.example.com").isPresent());
+        assertFalse(contexts.claim(signed + "A", "b1", "https://app1.example.com").isPresent());
+        assertFalse(contexts.claim(".", "b1", "https://app1.example.com").isPresent());
+
+        // a full store drops the oldest, and the signed id outlives it
+        for (int i = 0; i < 5; i++) {
+            contexts.claim(contexts.create("none", "/x", "https://app1.example.com"), "attacker", "https://app1.example.com");
+            contexts.create("none", "/x", "https://app1.example.com");
+        }
+        assertEquals(4, contexts.size());
         assertFalse(contexts.claim(c1, "b1", "https://app1.example.com").isPresent());
-        assertTrue(contexts.create("admin", "/d", "https://app1.example.com").isPresent());
+        assertEquals("admin", contexts.claim(signed, "b1", "https://app1.example.com").orElseThrow().policyId());
+
+        now.addAndGet(200L);
+        assertFalse(contexts.claim(signed, "b1", "https://app1.example.com").isPresent());
+        contexts.create("admin", "/d", "https://app1.example.com");
+        assertEquals("expired contexts are dropped", 3, contexts.size());
 
         BrowserStateStore states = new BrowserStateStore(100L, 1, now::get);
-        BrowserStateStore.BrowserState state = states.getOrCreate(null).orElseThrow();
-        assertFalse(states.getOrCreate(null).isPresent());
+        BrowserStateStore.BrowserState state = states.getOrCreate(null);
+        BrowserStateStore.BrowserState passwordChecked = states.getOrCreate(null);
+        states.markPending(passwordChecked);
+        for (int i = 0; i < 5; i++) {
+            states.getOrCreate(null);
+        }
+        assertEquals(2, states.size());
+        assertSame("kept apart from the anonymous ones", passwordChecked, states.get(passwordChecked.binding()).orElseThrow());
+        assertSame("evicted, but still in use", state, states.get(state.binding()).orElseThrow());
+        for (String forged : new String[]{"", ".", "x", "x.x", state.binding() + "A", "A" + state.binding()}) {
+            assertFalse(forged, states.get(forged).isPresent());
+        }
         assertTrue(states.checkCsrf(state, state.csrfToken()));
         assertFalse(states.checkCsrf(state, "x"));
         now.addAndGet(200L);
-        assertFalse(states.get(state.binding()).isPresent());
-        assertTrue(states.getOrCreate(null).isPresent());
+        states.getOrCreate(null);
+        states.markPending(states.getOrCreate(null));
+        assertEquals("idle states are dropped", 1, states.size());
+        assertSame("even then a request in progress shares its state", passwordChecked, states.get(passwordChecked.binding()).orElseThrow());
+    }
+
+    @Test
+    public void evictedStateIsRebuiltFromItsCookie() throws Exception {
+        BrowserStateStore states = new BrowserStateStore(100L, 1, () -> 1000L);
+        BrowserStateStore.BrowserState state = states.getOrCreate(null);
+        String binding = state.binding();
+        String csrf = state.csrfToken();
+        java.lang.ref.WeakReference<Object> watch = new java.lang.ref.WeakReference<>(state);
+        state = null;
+        for (int i = 0; i < 100 && watch.get() != null; i++) {
+            states.getOrCreate(null);
+            System.gc();
+            Thread.sleep(10);
+        }
+        assertNull("evicted states are not kept in memory", watch.get());
+        assertTrue(states.checkCsrf(states.get(binding).orElseThrow(), csrf));
     }
 }

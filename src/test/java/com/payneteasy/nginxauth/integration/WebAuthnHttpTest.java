@@ -486,7 +486,279 @@ public class WebAuthnHttpTest {
         assertEquals(AuthenticationMethod.LDAP_WEBAUTHN, session(browser).getMethod());
     }
 
+    // ------------------------------------------------------------------ limits
+
+    @Test
+    public void passwordAloneDoesNotResetTheCodeCounter() throws Exception {
+        start(null, true);
+        for (String user : new String[]{"guess-1", "guess-2"}) {
+            server.user(user, "pw");
+            server.totpUsers.put(user, true);
+        }
+        for (int i = 0; i < 2; i++) {
+            assertTrue(login(browser(), "back=%2Fapp", "guess-1", "pw", "00000" + i).body.contains("Authentication failed"));
+            assertTrue(login(browser(), "back=%2Fapp", "guess-1", "pw", null).body.contains("Verification code is empty"));
+        }
+        // the third guess is not checked, even though it is right
+        Browser browser = browser();
+        assertTrue(login(browser, "back=%2Fapp", "guess-1", "pw", TestServer.TOTP_CODE).body.contains("Authentication failed"));
+        assertNull(browser.cookies.get("AUTH_TOKEN"));
+
+        // the same counter guards the password change form
+        Map<String, String> change = form("j_username", "guess-1", "j_password", "pw", "j_password_new_1", "pw2", "j_password_new_2", "pw2",
+                "j_code", TestServer.TOTP_CODE, "j_csrf", browser.get("/auth?back=%2Fapp").csrf(), "back", "/app");
+        assertTrue(browser.postForm("/auth/change-password", change).body.contains("Authentication failed"));
+        assertEquals("pw", server.passwords.get("guess-1"));
+
+        // other users are not affected, one mistake is forgiven and a right code clears the counter
+        for (int i = 0; i < 2; i++) {
+            login(browser(), "back=%2Fapp", "guess-2", "pw", "000000");
+            assertEquals(302, login(browser(), "back=%2Fapp", "guess-2", "pw", TestServer.TOTP_CODE).status);
+        }
+    }
+
+    @Test
+    public void wrongCodesDoNotBlockTheSecurityKey() throws Exception {
+        start(null, true);
+        server.user("guess-3", "pw");
+        server.totpUsers.put("guess-3", true);
+        enroll("guess-3", new SoftAuthenticator());
+        for (int i = 0; i < 5; i++) {
+            assertTrue(login(browser(), "back=%2Fapp", "guess-3", "pw", "000000").body.contains("Authentication failed"));
+        }
+        assertEquals(303, login(browser(), "back=%2Fapp", "guess-3", "pw", null).status);
+    }
+
+    @Test
+    public void logoutStopsLoginWaitingForLdapEvenAfterAFlood() throws Exception {
+        start(STRICT_POLICY, true);
+        server.user("tina", "pw");
+        server.totpUsers.put("tina", true);
+        SoftAuthenticator key = new SoftAuthenticator();
+        enroll("tina", key);
+        for (String code : new String[]{TestServer.TOTP_CODE, null}) {
+            Browser browser = browser();
+            browser.get("/auth?back=%2Fapp");
+            server.onBind = password -> {
+                server.onBind = ignored -> { };
+                anonymousFlood();
+                Browser sameBrowser = browser();
+                sameBrowser.cookies.putAll(browser.cookies);
+                try {
+                    assertEquals(200, sameBrowser.postForm("/auth/logout", form("j_csrf", sameBrowser.get("/auth/logout").csrf())).status);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            };
+            Browser.Response late = login(browser, "back=%2Fapp", "tina", "pw", code);
+            assertTrue(late.body, late.body.contains("Your login was interrupted"));
+            assertNull(browser.cookies.get("AUTH_TOKEN"));
+        }
+    }
+
+    @Test
+    public void resetStopsPasswordChangeInProgress() throws Exception {
+        start(null, true);
+        for (boolean expired : new boolean[]{true, false}) {
+            String uid = "uma-" + expired;
+            server.user(uid, "pw");
+            server.totpUsers.put(uid, true);
+            if (expired) {
+                server.mustChange.put(uid, true);
+            }
+            // the reset comes after the change, while the new password is being checked
+            server.onBind = password -> {
+                if (password.equals("pw2")) {
+                    try {
+                        server.webauthn.service().adminReset(uid, null, "it");
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+            };
+            Browser browser = browser();
+            String csrf = browser.get("/auth?back=%2Fapp").csrf();
+            Browser.Response late = browser.postForm("/auth/change-password", form("j_username", uid, "j_password", "pw", "j_code", TestServer.TOTP_CODE,
+                    "j_password_new_1", "pw2", "j_password_new_2", "pw2", "j_csrf", csrf, "back", "/app"));
+            assertTrue(late.body, late.body.contains("Please log in with the new password"));
+            assertNull(browser.cookies.get("AUTH_TOKEN"));
+            server.onBind = ignored -> { };
+            assertEquals(302, login(browser, "back=%2Fapp", uid, "pw2", TestServer.TOTP_CODE).status);
+        }
+    }
+
+    @Test
+    public void resetStopsLoginWaitingInTheLimiter() throws Exception {
+        start(null, true);
+        for (boolean change : new boolean[]{false, true}) {
+            String uid = "vera-" + change;
+            server.user(uid, "pw");
+            server.totpUsers.put(uid, true);
+            // one wrong password: the next attempt waits two seconds before the bind
+            login(browser(), "back=%2Fapp", uid, "wrong", null);
+            Browser browser = browser();
+            Map<String, String> fields = form("j_username", uid, "j_password", "pw", "j_code", TestServer.TOTP_CODE, "j_password_new_1", "pw2",
+                    "j_password_new_2", "pw2", "j_csrf", browser.get("/auth?back=%2Fapp").csrf(), "back", "/app");
+            java.util.concurrent.atomic.AtomicBoolean bound = new java.util.concurrent.atomic.AtomicBoolean();
+            server.onBind = ignored -> bound.set(true);
+            java.util.concurrent.CompletableFuture<Browser.Response> late = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try {
+                    return browser.postForm(change ? "/auth/change-password" : "/auth/login", fields);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            Thread.sleep(700);
+            assertFalse("still waiting", bound.get());
+            server.webauthn.service().adminReset(uid, null, "it");
+            assertEquals(200, late.get().status);
+            assertTrue(bound.get());
+            assertNull(browser.cookies.get("AUTH_TOKEN"));
+        }
+    }
+
+    @Test
+    public void logoutAndResetStopLoginThatHasJustArrived() throws Exception {
+        start(null, true);
+        for (String variant : new String[]{"login-reset", "login-logout", "change-password-reset", "change-password-logout"}) {
+            server.user(variant, "pw");
+            server.totpUsers.put(variant, true);
+            Browser browser = browser();
+            Map<String, String> fields = form("j_username", variant, "j_password", "pw", "j_code", TestServer.TOTP_CODE, "j_password_new_1", "pw2",
+                    "j_password_new_2", "pw2", "j_csrf", browser.get("/auth?back=%2Fapp").csrf(), "back", "/app");
+            var states = server.webauthn.states();
+            var state = states.get(browser.cookies.get("__Host-AUTH_BINDING")).orElseThrow();
+            java.util.concurrent.CompletableFuture<Browser.Response> late;
+            synchronized (states) { // the request cannot even look up its browser state
+                late = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return browser.postForm("/auth/" + variant.replaceAll("-(reset|logout)", ""), fields);
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                });
+                Thread.sleep(500);
+                if (variant.endsWith("reset")) {
+                    server.webauthn.service().adminReset(variant, null, "it");
+                } else {
+                    server.webauthn.service().logout(state, null);
+                }
+            }
+            assertEquals(variant, 200, late.get().status);
+            assertNull(variant, browser.cookies.get("AUTH_TOKEN"));
+        }
+    }
+
+    private void anonymousFlood() {
+        for (int i = 0; i < 20_001; i++) {
+            String binding = server.webauthn.states().getOrCreate(null).binding();
+            server.webauthn.contexts().claim(server.webauthn.contexts().create("none", "/", "https://app1.example.com"), binding, "https://app1.example.com");
+            server.webauthn.contexts().create("none", "/", "https://app1.example.com");
+        }
+    }
+
+    @Test
+    public void anonymousFloodDoesNotDisturbLogins() throws Exception {
+        start(STRICT_POLICY, true);
+        server.user("olga", "pw");
+        server.totpUsers.put("olga", true);
+        SoftAuthenticator key = new SoftAuthenticator();
+        enroll("olga", key);
+
+        // the login page is open, the password is not sent yet
+        Browser browser = browser();
+        String ctx = authRequest(browser, "admin", "/admin?x=1").header("X-Login-Context");
+        Browser.Response page = browser.get("/auth?ctx=" + ctx);
+        String signed = page.body.replaceAll("(?s).*name=\"ctx\" value=\"([^\"]+)\".*", "$1");
+        assertTrue(signed, signed.contains("."));
+        anonymousFlood();
+        Browser.Response posted = browser.postForm("/auth/login", form("j_username", "olga", "j_password", "pw", "j_code", "", "j_csrf", page.csrf(), "ctx", signed));
+        assertEquals(posted.body, 303, posted.status);
+
+        // the password is accepted, the key is not touched yet
+        anonymousFlood();
+        JsonObject result = ceremony(browser, browser.get("/auth/verify").csrf(), purpose("login"), key);
+        assertEquals("/admin?x=1", result.get("redirect").getAsString());
+        assertEquals(200, authRequest(browser, "admin", "/admin").status);
+
+        // a new user can still start, and a logged-in one can log out
+        anonymousFlood();
+        String other = authRequest(browser(), "admin", "/admin").header("X-Login-Context");
+        assertEquals(200, browser().get("/auth?ctx=" + other).status);
+        assertEquals(200, browser.postForm("/auth/logout", form("j_csrf", browser.get("/auth/logout").csrf())).status);
+        assertNull(session(browser));
+    }
+
+    @Test
+    public void urlsTheBrowserSendsRawAreNotAnExpiredLink() throws Exception {
+        start(STRICT_POLICY, false);
+        server.user("pavel", "pw");
+        for (String[] uri : new String[][]{{"/app?q=a|b", "/app?q=a%7Cb"}, {"/app?f={1}", "/app?f=%7B1%7D"}, {"//evil.example/", "/"}}) {
+            Browser browser = browser();
+            String ctx = authRequest(browser, "none", uri[0]).header("X-Login-Context");
+            Browser.Response done = login(browser, "ctx=" + ctx, "pavel", "pw", null);
+            assertEquals(uri[0], 302, done.status);
+            assertTrue(done.header("Location"), done.header("Location").endsWith(uri[1]));
+            assertFalse(done.header("Location").contains("evil"));
+        }
+    }
+
+    @Test
+    public void bindingCookieCannotComeFromANeighbourHost() throws Exception {
+        start(null, false);
+        Browser browser = browser();
+        String cookie = browser.get("/auth?back=%2Fapp").raw.headers().allValues("Set-Cookie").stream()
+                .filter(c -> c.startsWith("__Host-AUTH_BINDING=")).findFirst().orElseThrow();
+        // what browsers demand from the __Host- prefix; otherwise they drop the cookie
+        assertTrue(cookie, cookie.contains("; Secure") && cookie.matches(".*; Path=/(;.*|$)"));
+        assertFalse(cookie, cookie.toLowerCase().contains("domain="));
+        assertTrue(cookie, cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+
+        // the same value under a name any host may set is not a binding
+        String csrf = browser.get("/auth?back=%2Fapp").csrf();
+        browser.cookies.put("AUTH_BINDING", browser.cookies.remove("__Host-AUTH_BINDING"));
+        assertEquals(403, browser.postForm("/auth/logout", form("j_csrf", csrf)).status);
+    }
+
     // ------------------------------------------------------------------ logout and admin
+
+    @Test
+    public void logoutWorksAfterTheBindingIsLost() throws Exception {
+        start(null, false);
+        server.user("rita", "pw");
+        Browser browser = browser();
+        assertEquals(302, login(browser, "back=%2Fapp", "rita", "pw", null).status);
+        browser.cookies.remove("__Host-AUTH_BINDING");
+        String csrf = browser.get("/auth/logout").csrf();
+        String token = browser.cookies.get("AUTH_TOKEN");
+        assertEquals(200, browser.postForm("/auth/logout", form("j_csrf", csrf)).status);
+        assertFalse(server.app.tokens().peekSession(token).isPresent());
+    }
+
+    @Test
+    public void resetThatIsNotFullyUnderstoodChangesNothing() throws Exception {
+        start(null, true);
+        server.user("sam", "pw");
+        server.totpUsers.put("sam", true);
+        enroll("sam", new SoftAuthenticator());
+        for (String body : new String[]{
+                "{\"uid\":\"sam\",\"grant\":\"true\",\"issuedBy\":\"it\"}",
+                "{\"uid\":\"sam\",\"grant\":null,\"issuedBy\":\"it\"}",
+                "{\"uid\":\"sam\",\"Grant\":true,\"issuedBy\":\"it\"}",
+                "{\"uid\":\"sam\",\"uses\":1,\"issuedBy\":\"it\"}",
+                "{\"uid\":\"sam\",\"grant\":\"true\",\"issuedBy\":\"it\",\"grant\":false}",
+                "{\"uid\":\"sam\",\"issuedBy\":\"it\"} {}",
+                "{\"uid\":sam,\"issuedBy\":\"it\"}",
+                "{\"uid\":\"sam\",\"grant\":FALSE,\"issuedBy\":\"it\"}",
+                "[]", "",
+                "{\"uid\":\"sam\"}"}) {
+            assertEquals(body, 400, adminStatus("POST", "/admin/webauthn/reset", body, "Bearer " + TestServer.ADMIN_TOKEN));
+            assertEquals(1, server.webauthn.repository().find("sam").orElseThrow().credentials().size());
+        }
+        assertEquals(400, adminStatus("POST", "/admin/webauthn/grant", "{\"uid\":\"sam\",\"issuedBy\":\"it\",\"ttl\":1}", "Bearer " + TestServer.ADMIN_TOKEN));
+        adminCall("POST", "/admin/webauthn/reset", "{\"uid\":\"sam\",\"grant\":false,\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN);
+        assertEquals(0, server.webauthn.repository().find("sam").orElseThrow().credentials().size());
+    }
 
     @Test
     public void logoutNeedsPostWithCsrf() throws Exception {

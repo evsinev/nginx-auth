@@ -35,7 +35,7 @@ public class VerifyPageServlet extends HttpServlet {
         long now = System.currentTimeMillis();
         PreAuth pre = stateOpt.map(BrowserState::preAuth).orElse(null);
         if (pre == null || !pre.isLive(now, webauthn.config().getPreauthTtlMillis())) {
-            BrowserState state = stateOpt.isPresent() ? stateOpt.get() : web.ensureBinding(aRequest, aResponse).orElse(null);
+            BrowserState state = stateOpt.isPresent() ? stateOpt.get() : web.ensureBinding(aRequest, aResponse);
             web.loginForm(aResponse, state, pre == null ? "/" : pre.back(), null, null, "Your login has expired. Please enter your password again.");
             return;
         }

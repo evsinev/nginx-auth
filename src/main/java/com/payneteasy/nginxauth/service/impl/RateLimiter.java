@@ -77,7 +77,8 @@ public class RateLimiter {
         this.ipMaxFailures = ipMaxFailures;
         this.delaysSeconds = Arrays.copyOf(delaysSeconds, delaysSeconds.length);
         this.lockoutMillis = lockoutMillis;
-        this.failureWindowMillis = failureWindowMillis;
+        // a bucket forgotten before its lockout ends would end the lockout
+        this.failureWindowMillis = Math.max(failureWindowMillis, lockoutMillis);
         this.clock = clock;
         this.sleeper = sleeper;
         this.delaySlots = new Semaphore(maxConcurrentDelays);
@@ -109,6 +110,33 @@ public class RateLimiter {
         }
 
         return new Attempt(ip, username, denied, delayMillis);
+    }
+
+    /**
+     * Counts a verification code attempt before the code is checked, so parallel guesses cannot outrun the
+     * counter. Unlike the password counter it survives a successful bind: only {@link #codeAccepted} clears it.
+     *
+     * @return false when the code must not be checked
+     */
+    public boolean beginCode(String username) {
+        long now = clock.getAsLong();
+        boolean[] allowed = new boolean[1];
+        buckets.compute(codeKey(username), (k, bucket) -> {
+            if (bucket == null || now - bucket.lastFailureAt >= failureWindowMillis) {
+                allowed[0] = true;
+                return new Bucket(1, now);
+            }
+            if (bucket.failures >= maxFailures && now - bucket.lastFailureAt < lockoutMillis) {
+                return bucket;
+            }
+            allowed[0] = true;
+            return new Bucket(bucket.failures + 1, now);
+        });
+        return allowed[0];
+    }
+
+    public void codeAccepted(String username) {
+        buckets.remove(codeKey(username));
     }
 
     public final class Attempt {
@@ -156,6 +184,14 @@ public class RateLimiter {
 
         public void succeeded() {
             recordSuccess(username);
+        }
+
+        /** The password was right, the verification code was not: only the address is charged here, see {@link #beginCode}. */
+        public void codeFailed() {
+            recordSuccess(username);
+            if (ip != null) {
+                bump(ipKey(ip), clock.getAsLong());
+            }
         }
     }
 
@@ -242,6 +278,10 @@ public class RateLimiter {
 
     private static String userKey(String username) {
         return "user:" + username;
+    }
+
+    private static String codeKey(String username) {
+        return "code:" + username;
     }
 
     private static String ipKey(String ip) {

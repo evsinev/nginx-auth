@@ -39,7 +39,7 @@ public class LegacyModeHttpTest {
 
         Browser.Response page = browser.get("/auth?back=%2Fapp");
         assertEquals(200, page.status);
-        assertNull(browser.cookies.get("AUTH_BINDING"));
+        assertNull(browser.cookies.get("__Host-AUTH_BINDING"));
         assertFalse(page.body.contains("j_csrf"));
         Matcher nonce = NONCE.matcher(page.body);
         assertEquals(true, nonce.find());

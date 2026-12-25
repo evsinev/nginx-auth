@@ -1,6 +1,9 @@
 package com.payneteasy.nginxauth.webauthn;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -34,6 +37,17 @@ public final class SecureTokens {
             return false;
         }
         return MessageDigest.isEqual(aExpected.getBytes(StandardCharsets.UTF_8), aActual.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** HMAC-SHA256, base64url without padding. */
+    public static String hmac(byte[] aKey, String aData) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(aKey, "HmacSHA256"));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(aData.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HmacSHA256 is not available", e);
+        }
     }
 
     public static byte[] sha256(byte[] aData) {

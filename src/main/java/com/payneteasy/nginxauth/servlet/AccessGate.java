@@ -73,15 +73,10 @@ final class AccessGate {
                     "decision", decision.name().toLowerCase(), "method", session.get().getMethod().name());
         }
 
-        String back = aBack == null ? null : BackUrl.normalize(aBack).orElse(null);
+        String back = BackUrl.fromRequestUri(aBack, LoginFormServlet.MAX_BACK);
         String origin = webauthn.origins().resolve(aRequest).orElse(null);
-        Optional<String> contextId = webauthn.contexts().create(policyId, back, origin);
-        if (contextId.isEmpty()) {
-            LOG.warn("Login context store is full");
-        }
-        // an empty header still makes nginx redirect with ctx=, which the login page rejects instead of
-        // silently falling back to policyId=none
-        aResponse.setHeader(LOGIN_CONTEXT_HEADER, contextId.orElse(""));
-        return new Result(Outcome.LOGIN, contextId.orElse(""), null);
+        String contextId = webauthn.contexts().create(policyId, back, origin);
+        aResponse.setHeader(LOGIN_CONTEXT_HEADER, contextId);
+        return new Result(Outcome.LOGIN, contextId, null);
     }
 }

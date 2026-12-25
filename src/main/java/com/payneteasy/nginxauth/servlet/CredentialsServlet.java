@@ -51,11 +51,7 @@ public class CredentialsServlet extends HttpServlet {
                     + URLEncoder.encode(WebAuthnWeb.AUTH_URL + "/credentials", StandardCharsets.UTF_8));
             return;
         }
-        Optional<BrowserState> state = web.ensureBinding(aRequest, aResponse);
-        if (state.isEmpty()) {
-            web.message(aResponse, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Service busy", "Service busy. Please try again later.", null, null);
-            return;
-        }
+        BrowserState state = web.ensureBinding(aRequest, aResponse);
         String uid = session.get().getCanonicalUid();
         UserRecord record = webauthn.service().isUsableFor(uid) ? webauthn.repository().find(uid).orElse(null) : null;
 
@@ -74,7 +70,7 @@ public class CredentialsServlet extends HttpServlet {
                 rows.add(row);
             }
         }
-        VelocityBuilder velocity = web.page(state.get());
+        VelocityBuilder velocity = web.page(state);
         velocity.add("USER", uid);
         velocity.add("METHOD", session.get().getMethod().name());
         velocity.add("CREDENTIALS", rows);

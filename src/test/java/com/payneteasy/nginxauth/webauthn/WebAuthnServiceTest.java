@@ -857,7 +857,7 @@ public class WebAuthnServiceTest {
         String response = key.get(ceremony.publicKeyJson(), ORIGIN);
         f.service.beforeCommitHook = () -> {
             try {
-                f.service.adminReset("alice", null);
+                f.service.adminReset("alice", null, "test");
             } catch (WebAuthnException e) {
                 throw new IllegalStateException(e);
             }
@@ -871,10 +871,78 @@ public class WebAuthnServiceTest {
     }
 
     @Test
+    public void logoutReachesFinishInProgressAfterEviction() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("alice", key);
+        String secret = f.service.adminIssueGrant("bob", new WebAuthnService.GrantSpec(24, 1, "test"));
+        for (boolean recovery : new boolean[]{false, true}) {
+            BrowserState state = f.ldapLogin(recovery ? "bob" : "alice", List.of(), "none");
+            if (recovery) {
+                assertTrue(f.service.verifyRecoverySecret(state, secret));
+            }
+            Ceremony ceremony = recovery ? f.service.startRecoveryEnroll(state, ORIGIN) : f.service.startLogin(state, ORIGIN);
+            String response = recovery ? new SoftAuthenticator().create(ceremony.publicKeyJson(), ORIGIN) : key.get(ceremony.publicKeyJson(), ORIGIN);
+            f.service.beforeCommitHook = () -> {
+                for (int i = 0; i < 1001; i++) { // more logins than the store keeps
+                    f.states.markPending(f.states.getOrCreate(null));
+                }
+                f.service.logout(f.states.get(state.binding()).orElseThrow(), null);
+            };
+            expectFailure("preauth_changed", () -> f.service.finish(state, ORIGIN, null, recovery ? "recovery_enroll" : "login", ceremony.transactionId(), response, null));
+            f.service.beforeCommitHook = () -> { };
+        }
+        assertTrue(f.repository.find("bob").orElseThrow().credentials().isEmpty());
+        assertTrue(f.repository.find("bob").orElseThrow().enrollmentGrant().isUsable(f.now.get()));
+    }
+
+    @Test
+    public void logoutMarkSurvivesFloodAndGarbageCollection() throws Exception {
+        f = new WebAuthnFixture();
+        long[] started = new long[1];
+        String binding = logoutOfRunningSession(started);
+        for (int i = 0; i < 1001; i++) {
+            f.states.getOrCreate(null);
+        }
+        System.gc();
+        Thread.sleep(50);
+        BrowserState late = f.states.get(binding).orElseThrow();
+        assertFalse(f.service.issueSession(late, started[0], com.payneteasy.nginxauth.service.Session.withoutWebAuthn("alice", "alice", List.of(),
+                com.payneteasy.nginxauth.service.AuthenticationMethod.LDAP_TOTP, f.now.get())
+                .withLogin("alice", f.service.loginGeneration("alice"), f.service.nextLoginSequence())).isPresent());
+    }
+
+    /** Leaves no reference to the browser state behind. */
+    private String logoutOfRunningSession(long[] aStarted) throws Exception {
+        BrowserState state = f.browser();
+        String token = issueTotp(state, f.service.loginGeneration("alice"), f.service.nextLoginSequence()).orElseThrow();
+        aStarted[0] = f.service.nextLoginSequence();
+        f.service.logout(state, token);
+        return state.binding();
+    }
+
+    @Test
+    public void resetStopsLoginsStartedBeforeIt() throws Exception {
+        f = new WebAuthnFixture();
+        BrowserState state = f.browser();
+        long generation = f.service.loginGeneration("alice");
+        long started = f.service.nextLoginSequence();
+        f.service.adminReset("alice", null, "test");
+
+        assertFalse(issueTotp(state, generation, started).isPresent());
+        assertTrue(issueTotp(state, generation, f.service.nextLoginSequence()).isPresent());
+    }
+
+    private Optional<String> issueTotp(BrowserState aState, long aGeneration, long aSequence) {
+        return f.service.issueSession(aState, aState.generation(), com.payneteasy.nginxauth.service.Session.withoutWebAuthn("alice", "alice", List.of(),
+                com.payneteasy.nginxauth.service.AuthenticationMethod.LDAP_TOTP, f.now.get()).withLogin("alice", aGeneration, aSequence));
+    }
+
+    @Test
     public void resetRevokesOldGrantAndCanIssueNew() throws Exception {
         f = new WebAuthnFixture();
         String oldSecret = f.service.adminIssueGrant("alice", new WebAuthnService.GrantSpec(24, 1, "test"));
-        Optional<String> newSecret = f.service.adminReset("alice", new WebAuthnService.GrantSpec(24, 1, "test"));
+        Optional<String> newSecret = f.service.adminReset("alice", new WebAuthnService.GrantSpec(24, 1, "test"), "test");
         assertTrue(newSecret.isPresent());
         BrowserState state = f.ldapLogin("alice", List.of(), "none");
         assertFalse(f.service.verifyRecoverySecret(state, oldSecret));

@@ -47,6 +47,64 @@ public class RateLimiterTest {
     }
 
     @Test
+    public void codeCounterSurvivesSuccessfulBinds() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        assertTrue(limiter.beginCode("alice"));
+        limiter.begin("1.1.1.1", "alice").succeeded();
+        assertTrue(limiter.beginCode("alice"));
+        limiter.begin("1.1.1.1", "alice").succeeded();
+        assertFalse(limiter.beginCode("alice"));
+        assertTrue(limiter.beginCode("bob"));
+        assertFalse("codes do not count as wrong passwords", limiter.begin("1.1.1.1", "alice").denied());
+
+        // refused attempts do not prolong the lockout; after it one guess per interval
+        now.addAndGet(299_999L);
+        assertFalse(limiter.beginCode("alice"));
+        now.addAndGet(1L);
+        assertTrue(limiter.beginCode("alice"));
+        assertFalse(limiter.beginCode("alice"));
+
+        limiter.codeAccepted("alice");
+        assertTrue(limiter.beginCode("alice"));
+        assertTrue(limiter.beginCode("alice"));
+        assertFalse(limiter.beginCode("alice"));
+        now.addAndGet(900_000L);
+        assertTrue("the window has passed", limiter.beginCode("alice"));
+        assertTrue(limiter.beginCode("alice"));
+    }
+
+    @Test
+    public void lockoutLongerThanTheWindowIsKept() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = new RateLimiter(2, 20, new int[]{0}, 1_800_000L, 900_000L, 32, now::get, millis -> { });
+        for (int i = 0; i < 2; i++) {
+            limiter.begin("1.1.1.1", "alice").failed();
+            assertTrue(limiter.beginCode("alice"));
+        }
+        now.addAndGet(1_799_999L);
+        assertTrue(limiter.begin("1.1.1.1", "alice").denied());
+        assertFalse(limiter.beginCode("alice"));
+        now.addAndGet(1L);
+        assertFalse(limiter.begin("1.1.1.1", "alice").denied());
+        assertTrue(limiter.beginCode("alice"));
+    }
+
+    @Test
+    public void wrongCodeIsChargedToTheAddressOnly() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        for (int i = 0; i < 20; i++) {
+            RateLimiter.Attempt attempt = limiter.begin("1.1.1.1", "alice");
+            assertFalse(attempt.denied());
+            assertEquals(0L, attempt.delayMillis());
+            attempt.codeFailed();
+        }
+        assertTrue(limiter.begin("1.1.1.1", "alice").denied());
+        assertFalse(limiter.begin("2.2.2.2", "alice").denied());
+    }
+
+    @Test
     public void delayIsNotDeny() {
         AtomicLong now = new AtomicLong(1_000L);
         RateLimiter limiter = defaultLimiter(now);

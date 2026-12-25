@@ -4,6 +4,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import com.payneteasy.nginxauth.webauthn.Audit;
 import com.payneteasy.nginxauth.webauthn.SecureTokens;
 import com.payneteasy.nginxauth.webauthn.WebAuthnContext;
@@ -19,9 +22,11 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Admin API on the loopback-only admin connector. Authenticated by WEBAUTHN_ADMIN_TOKEN only.
@@ -31,6 +36,9 @@ public class AdminServlet extends HttpServlet {
     static final int MAX_BODY_BYTES = 8 * 1024;
     static final int MAX_TTL_HOURS  = 24 * 30;
     static final int MAX_USES       = 10;
+
+    private static final Set<String> GRANT_KEYS = Set.of("uid", "issuedBy", "ttlHours", "uses");
+    private static final Set<String> RESET_KEYS = Set.of("uid", "issuedBy", "ttlHours", "uses", "grant");
 
     private final WebAuthnContext webauthn;
     private final String          expectedAuthorization;
@@ -52,14 +60,20 @@ public class AdminServlet extends HttpServlet {
         try {
             if ("POST".equals(aRequest.getMethod()) && "/reset".equals(path)) {
                 JsonObject body = body(aRequest);
+                checkKeys(body, RESET_KEYS);
                 String uid = uid(string(body, "uid"));
-                GrantSpec grant = Boolean.TRUE.equals(bool(body, "grant")) ? grantSpec(body) : null;
-                Optional<String> secret = webauthn.service().adminReset(uid, grant);
+                String issuedBy = issuedBy(body);
+                boolean withGrant = bool(body, "grant");
+                if (!withGrant && (body.has("ttlHours") || body.has("uses"))) {
+                    throw new IllegalArgumentException("ttlHours and uses need grant=true");
+                }
+                Optional<String> secret = webauthn.service().adminReset(uid, withGrant ? grantSpec(body) : null, issuedBy);
                 JsonObject out = ok();
                 secret.ifPresent(s -> out.addProperty("secret", s));
                 json(aResponse, HttpServletResponse.SC_OK, out);
             } else if ("POST".equals(aRequest.getMethod()) && "/grant".equals(path)) {
                 JsonObject body = body(aRequest);
+                checkKeys(body, GRANT_KEYS);
                 String uid = uid(string(body, "uid"));
                 String secret = webauthn.service().adminIssueGrant(uid, grantSpec(body));
                 JsonObject out = ok();
@@ -117,11 +131,24 @@ public class AdminServlet extends HttpServlet {
         if (uses < 1 || uses > MAX_USES) {
             throw new IllegalArgumentException("uses must be 1.." + MAX_USES);
         }
+        return new GrantSpec(ttlHours, (int) uses, issuedBy(aBody));
+    }
+
+    private static String issuedBy(JsonObject aBody) {
         String issuedBy = string(aBody, "issuedBy");
         if (issuedBy == null || issuedBy.isBlank() || issuedBy.length() > 128) {
             throw new IllegalArgumentException("issuedBy is required");
         }
-        return new GrantSpec(ttlHours, (int) uses, issuedBy);
+        return issuedBy;
+    }
+
+    /** A reset cannot be undone, so a request that is not fully understood changes nothing. */
+    private static void checkKeys(JsonObject aBody, Set<String> aAllowed) {
+        for (String key : aBody.keySet()) {
+            if (!aAllowed.contains(key)) {
+                throw new IllegalArgumentException("unknown field " + key);
+            }
+        }
     }
 
     private static String uid(String aUid) {
@@ -139,9 +166,24 @@ public class AdminServlet extends HttpServlet {
         if (bytes.length > MAX_BODY_BYTES) {
             throw new IllegalArgumentException("body too large");
         }
-        try {
-            return JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
-        } catch (RuntimeException e) {
+        try (JsonReader reader = new JsonReader(new StringReader(new String(bytes, StandardCharsets.UTF_8)))) {
+            reader.setStrictness(Strictness.STRICT);
+            JsonObject body = new JsonObject();
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                // JsonParser would keep the last one silently
+                if (body.has(name)) {
+                    throw new IllegalArgumentException("duplicate field");
+                }
+                body.add(name, JsonParser.parseReader(reader));
+            }
+            reader.endObject();
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new IllegalArgumentException("trailing data");
+            }
+            return body;
+        } catch (IOException | RuntimeException e) {
             throw new IllegalArgumentException("malformed JSON");
         }
     }
@@ -151,9 +193,15 @@ public class AdminServlet extends HttpServlet {
         return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : null;
     }
 
-    private static Boolean bool(JsonObject aObject, String aKey) {
+    private static boolean bool(JsonObject aObject, String aKey) {
         JsonElement value = aObject.get(aKey);
-        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() ? value.getAsBoolean() : null;
+        if (value == null) {
+            return false;
+        }
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException(aKey + " must be true or false");
+        }
+        return value.getAsBoolean();
     }
 
     private static long number(JsonObject aObject, String aKey, long aDefault) {

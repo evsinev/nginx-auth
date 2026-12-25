@@ -73,12 +73,7 @@ public class ShowLoginFormServlet extends HttpServlet {
             theWeb.message(aResponse, HttpServletResponse.SC_FORBIDDEN, "Unknown host", "This host is not configured for login.", null, null);
             return;
         }
-        Optional<BrowserState> stateOpt = theWeb.ensureBinding(aRequest, aResponse);
-        if (stateOpt.isEmpty()) {
-            theWeb.message(aResponse, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Service busy", "Service busy. Please try again later.", null, null);
-            return;
-        }
-        BrowserState state = stateOpt.get();
+        BrowserState state = theWeb.ensureBinding(aRequest, aResponse);
 
         LoginContext context = null;
         if (WebAuthnWeb.hasParameter(aRequest, WebAuthnWeb.CONTEXT_PARAM)) {

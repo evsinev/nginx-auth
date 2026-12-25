@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
@@ -230,12 +231,16 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
 
     /**
      * After a failed rename the file may hold either the old or the new record. Re-read it and make the
-     * cache and index follow the disk; if that is impossible, stop accepting changes.
+     * cache and index follow the disk; if that is impossible, stop accepting changes. A record that was saved
+     * before and cannot be found now is such a case: forgetting it would let the user in without the key.
      */
     private void reconcile(String aUid) {
         Path file = fileFor(aUid);
         try {
-            UserRecord onDisk = Files.exists(file, LinkOption.NOFOLLOW_LINKS) ? readFile(file, aUid) : null;
+            UserRecord onDisk = readIfExists(file, aUid);
+            if (onDisk == null && cache.containsKey(aUid)) {
+                throw new NoSuchFileException(file.toString());
+            }
             synchronized (indexLock) {
                 credentialOwners.values().removeIf(aUid::equals);
                 userHandleOwners.values().removeIf(aUid::equals);
@@ -256,6 +261,15 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
         } catch (Exception e) {
             failed = true;
             LOG.error("Credential storage is inconsistent for one user; refusing further changes until restart", e);
+        }
+    }
+
+    /** Null only when the file is known to be absent; {@code Files.exists} also says no on an I/O error. */
+    private UserRecord readIfExists(Path aFile, String aUid) throws IOException {
+        try {
+            return readFile(aFile, aUid);
+        } catch (NoSuchFileException e) {
+            return null;
         }
     }
 
