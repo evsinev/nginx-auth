@@ -112,9 +112,19 @@ public class WebAuthnHttpTest {
         return aBrowser.get("/auth/nginx-auth-request-check", headers);
     }
 
-    /** TOTP login, then bootstrap registration from the credentials page. */
+    /** TOTP login, then bootstrap registration from the credentials page; with an enrollment secret where the policy needs it. */
     private void enroll(String aUser, SoftAuthenticator aKey) throws Exception {
         Browser browser = browser();
+        if (server.webauthn.resolver().anyLocationRequiresWebAuthn()) {
+            String secret = adminCall("POST", "/admin/webauthn/grant", "{\"uid\":\"" + aUser + "\",\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN)
+                    .get("secret").getAsString();
+            assertEquals(303, login(browser, "back=%2Fapp", aUser, "pw", null).status);
+            String csrf = browser.get("/auth/verify").csrf();
+            assertEquals(303, browser.postForm("/auth/recovery", form("j_secret", secret, "j_csrf", csrf)).status);
+            JsonObject result = ceremony(browser, csrf, purpose("recovery_enroll"), aKey);
+            assertTrue(result.toString(), result.get("ok").getAsBoolean());
+            return;
+        }
         Browser.Response response = login(browser, "back=%2Fapp", aUser, "pw", TestServer.TOTP_CODE);
         assertEquals(302, response.status);
         Browser.Response page = browser.get("/auth/credentials");
@@ -785,6 +795,38 @@ public class WebAuthnHttpTest {
         assertEquals(400, adminStatus("POST", "/admin/webauthn/grant", "{\"uid\":\"sam\",\"issuedBy\":\"it\",\"ttl\":1}", "Bearer " + TestServer.ADMIN_TOKEN));
         adminCall("POST", "/admin/webauthn/reset", "{\"uid\":\"sam\",\"grant\":false,\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN);
         assertEquals(0, server.webauthn.repository().find("sam").orElseThrow().credentials().size());
+    }
+
+    @Test
+    public void adminAnswersTellAMisspelledUid() throws Exception {
+        start(null, true);
+        server.user("JSmith", "pw");
+        server.totpUsers.put("JSmith", true);
+        enroll("JSmith", new SoftAuthenticator());
+        String admin = "Bearer " + TestServer.ADMIN_TOKEN;
+        assertEquals(404, adminStatus("POST", "/admin/webauthn/reset", "{\"uid\":\"jsmiht\",\"issuedBy\":\"it\"}", admin));
+        assertFalse(adminCall("GET", "/admin/webauthn/user?uid=jsmiht", null, TestServer.ADMIN_TOKEN).get("found").getAsBoolean());
+        assertTrue(adminCall("POST", "/admin/webauthn/grant", "{\"uid\":\"jsmiht\",\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN).has("warning"));
+        assertFalse(adminCall("POST", "/admin/webauthn/grant", "{\"uid\":\"jsmith\",\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN).has("warning"));
+
+        JsonObject shown = adminCall("GET", "/admin/webauthn/user?uid=jsmith", null, TestServer.ADMIN_TOKEN);
+        assertEquals("JSmith", shown.get("uid").getAsString());
+        assertEquals(1, shown.getAsJsonArray("credentials").size());
+        JsonObject reset = adminCall("POST", "/admin/webauthn/reset", "{\"uid\":\"jsmith\",\"issuedBy\":\"it\"}", TestServer.ADMIN_TOKEN);
+        assertEquals(1, reset.get("removedKeys").getAsInt());
+        assertEquals(1, reset.get("endedSessions").getAsInt());
+    }
+
+    @Test
+    public void uidRespelledInTheDirectoryStillNeedsTheKey() throws Exception {
+        start(null, true);
+        server.user("nora", "pw");
+        server.totpUsers.put("nora", true);
+        enroll("nora", new SoftAuthenticator());
+        server.uids.put("nora", "Nora");
+        Browser browser = browser();
+        assertEquals("second step, not a session or a code request", 303, login(browser, "back=%2Fapp", "nora", "pw", null).status);
+        assertTrue(browser.get("/auth/verify").body.contains("data-mode=\"login\""));
     }
 
     @Test

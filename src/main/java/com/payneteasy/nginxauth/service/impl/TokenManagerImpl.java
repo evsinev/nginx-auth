@@ -1,6 +1,7 @@
 package com.payneteasy.nginxauth.service.impl;
 
 import com.payneteasy.nginxauth.ldap.LoginNames;
+import com.payneteasy.nginxauth.ldap.Uids;
 import com.payneteasy.nginxauth.service.AuthenticationMethod;
 import com.payneteasy.nginxauth.service.ITokenManager;
 import com.payneteasy.nginxauth.service.Session;
@@ -106,13 +107,13 @@ public class TokenManagerImpl implements ITokenManager {
     }
 
     @Override
-    public void invalidateUser(String aCanonicalUid) {
-        removeIf(session -> aCanonicalUid.equals(session.getCanonicalUid()));
+    public int invalidateUser(String aCanonicalUid) {
+        return removeIf(session -> Uids.same(aCanonicalUid, session.getCanonicalUid()));
     }
 
     @Override
     public void invalidateByCredential(String aCanonicalUid, String aCredentialId) {
-        removeIf(session -> aCanonicalUid.equals(session.getCanonicalUid()) && aCredentialId.equals(session.getCredentialId()));
+        removeIf(session -> Uids.same(aCanonicalUid, session.getCanonicalUid()) && aCredentialId.equals(session.getCredentialId()));
     }
 
     @Override
@@ -189,10 +190,12 @@ public class TokenManagerImpl implements ITokenManager {
         return key;
     }
 
-    private void removeIf(Predicate<Session> aPredicate) {
+    private int removeIf(Predicate<Session> aPredicate) {
         theLock.writeLock().lock();
         try {
+            int before = theMap.size();
             theMap.values().removeIf(token -> aPredicate.test(token.session));
+            return before - theMap.size();
         } finally {
             theLock.writeLock().unlock();
         }

@@ -12,6 +12,7 @@ import com.payneteasy.nginxauth.webauthn.SecureTokens;
 import com.payneteasy.nginxauth.webauthn.WebAuthnContext;
 import com.payneteasy.nginxauth.webauthn.WebAuthnException;
 import com.payneteasy.nginxauth.webauthn.WebAuthnService.GrantSpec;
+import com.payneteasy.nginxauth.webauthn.WebAuthnService.ResetResult;
 import com.payneteasy.nginxauth.webauthn.storage.EnrollmentGrant;
 import com.payneteasy.nginxauth.webauthn.storage.FileCredentialRepository;
 import com.payneteasy.nginxauth.webauthn.storage.StoredCredential;
@@ -36,6 +37,8 @@ public class AdminServlet extends HttpServlet {
     static final int MAX_BODY_BYTES = 8 * 1024;
     static final int MAX_TTL_HOURS  = 24 * 30;
     static final int MAX_USES       = 10;
+
+    private static final String NEW_UID = "nothing was known about this uid; check the spelling, the directory is not asked";
 
     private static final Set<String> GRANT_KEYS = Set.of("uid", "issuedBy", "ttlHours", "uses");
     private static final Set<String> RESET_KEYS = Set.of("uid", "issuedBy", "ttlHours", "uses", "grant");
@@ -67,16 +70,30 @@ public class AdminServlet extends HttpServlet {
                 if (!withGrant && (body.has("ttlHours") || body.has("uses"))) {
                     throw new IllegalArgumentException("ttlHours and uses need grant=true");
                 }
-                Optional<String> secret = webauthn.service().adminReset(uid, withGrant ? grantSpec(body) : null, issuedBy);
+                ResetResult result = webauthn.service().adminReset(uid, withGrant ? grantSpec(body) : null, issuedBy);
+                if (!result.found() && !withGrant) {
+                    error(aResponse, HttpServletResponse.SC_NOT_FOUND, "nothing to reset: this uid has no keys, enrollment secret or sessions; check the spelling");
+                    return;
+                }
                 JsonObject out = ok();
-                secret.ifPresent(s -> out.addProperty("secret", s));
+                out.addProperty("removedKeys", result.removedKeys());
+                out.addProperty("endedSessions", result.endedSessions());
+                if (!result.found()) {
+                    out.addProperty("warning", NEW_UID);
+                }
+                result.secret().ifPresent(s -> out.addProperty("secret", s));
                 json(aResponse, HttpServletResponse.SC_OK, out);
             } else if ("POST".equals(aRequest.getMethod()) && "/grant".equals(path)) {
                 JsonObject body = body(aRequest);
                 checkKeys(body, GRANT_KEYS);
                 String uid = uid(string(body, "uid"));
-                String secret = webauthn.service().adminIssueGrant(uid, grantSpec(body));
+                GrantSpec grant = grantSpec(body);
+                boolean firstRecord = webauthn.repository().find(uid).isEmpty();
+                String secret = webauthn.service().adminIssueGrant(uid, grant);
                 JsonObject out = ok();
+                if (firstRecord) {
+                    out.addProperty("warning", NEW_UID);
+                }
                 out.addProperty("secret", secret);
                 json(aResponse, HttpServletResponse.SC_OK, out);
             } else if ("GET".equals(aRequest.getMethod()) && "/user".equals(path)) {
@@ -94,8 +111,9 @@ public class AdminServlet extends HttpServlet {
 
     private JsonObject show(String aUid) {
         JsonObject out = ok();
-        out.addProperty("uid", aUid);
         Optional<UserRecord> record = webauthn.repository().find(aUid);
+        out.addProperty("uid", record.map(UserRecord::uid).orElse(aUid));
+        out.addProperty("found", record.isPresent());
         JsonArray credentials = new JsonArray();
         if (record.isPresent()) {
             for (StoredCredential credential : record.get().credentials()) {

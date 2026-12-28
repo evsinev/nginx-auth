@@ -2,6 +2,7 @@ package com.payneteasy.nginxauth.servlet;
 
 import com.payneteasy.nginxauth.AppContext;
 import com.payneteasy.nginxauth.ldap.LdapPrincipal;
+import com.payneteasy.nginxauth.ldap.Uids;
 import com.payneteasy.nginxauth.policy.AccessChecker;
 import com.payneteasy.nginxauth.policy.EffectivePolicy;
 import com.payneteasy.nginxauth.policy.PolicySet;
@@ -187,7 +188,7 @@ final class WebAuthnLoginFlow {
                         web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
                         return;
                     }
-                    if (!principal.getCanonicalUid().equals(knownUid)) {
+                    if (!Uids.same(principal.getCanonicalUid(), knownUid)) {
                         // the uid was not readable before the change: end what other spellings of the login published
                         webauthn.service().revokeUserAfterPasswordChange(principal.getCanonicalUid());
                         loginSequence = webauthn.service().nextLoginSequence();
@@ -216,6 +217,10 @@ final class WebAuthnLoginFlow {
             }
 
             String uid = principal.getCanonicalUid();
+            if (principal.getGroups().isEmpty() && webauthn.resolver().hasGroupPolicies()) {
+                // normal for a user without groups; for all users it means that the directory does not show the attribute
+                LOG.warn("The directory returned no groups for {}: group policies do not apply", uid);
+            }
             EffectivePolicy policy;
             try {
                 policy = webauthn.resolver().resolve(principal.getGroups(), policyId);

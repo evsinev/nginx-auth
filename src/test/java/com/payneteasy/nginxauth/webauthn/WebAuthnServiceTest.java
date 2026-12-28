@@ -942,7 +942,7 @@ public class WebAuthnServiceTest {
     public void resetRevokesOldGrantAndCanIssueNew() throws Exception {
         f = new WebAuthnFixture();
         String oldSecret = f.service.adminIssueGrant("alice", new WebAuthnService.GrantSpec(24, 1, "test"));
-        Optional<String> newSecret = f.service.adminReset("alice", new WebAuthnService.GrantSpec(24, 1, "test"), "test");
+        Optional<String> newSecret = f.service.adminReset("alice", new WebAuthnService.GrantSpec(24, 1, "test"), "test").secret();
         assertTrue(newSecret.isPresent());
         BrowserState state = f.ldapLogin("alice", List.of(), "none");
         assertFalse(f.service.verifyRecoverySecret(state, oldSecret));
@@ -981,5 +981,152 @@ public class WebAuthnServiceTest {
         assertEquals(List.of("usb"), stored.transports());
         assertEquals("key", stored.name());
         assertEquals(f.now.get(), stored.createdAt());
+    }
+
+    // ------------------------------------------------------------------ uid spelled in another case
+
+    @Test
+    public void securityKeySurvivesAnotherSpellingOfTheUid() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("alice", key);
+        f.restart();
+
+        assertEquals(1, f.repository.find("Alice").orElseThrow().credentials().size());
+        String token = f.login("Alice", key);
+        assertEquals("backends get the spelling of the directory", "Alice", f.tokens.peekSession(token).orElseThrow().getCanonicalUid());
+        assertTrue(f.service.accessChecker().isSessionCredentialValid(f.tokens.peekSession(token).orElseThrow()));
+
+        // adding a key and removing it work too, in the same file
+        BrowserState state = f.browser();
+        Ceremony confirm = f.service.startRegister(state, ORIGIN, token);
+        NextCeremony next = (NextCeremony) f.service.finish(state, ORIGIN, token, "register", confirm.transactionId(), key.get(confirm.publicKeyJson(), ORIGIN), null);
+        f.service.finish(state, ORIGIN, token, "register", next.ceremony().transactionId(), new SoftAuthenticator().create(next.ceremony().publicKeyJson(), ORIGIN), "second");
+        f.restart();
+        assertEquals(2, f.repository.find("ALICE").orElseThrow().credentials().size());
+        assertEquals("alice", f.repository.find("ALICE").orElseThrow().uid());
+    }
+
+    @Test
+    public void resetFindsTheUserInAnySpelling() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("JSmith", key);
+        String token = f.login("JSmith", key);
+        BrowserState pending = f.ldapLogin("JSmith", List.of(), "none");
+        long before = f.service.nextLoginSequence();
+
+        WebAuthnService.ResetResult result = f.service.adminReset("jsmith", null, "it");
+
+        assertTrue(result.found());
+        assertEquals(1, result.removedKeys());
+        assertTrue(result.endedSessions() >= 1);
+        assertFalse(f.tokens.peekSession(token).isPresent());
+        assertEquals(null, pending.preAuth());
+        assertTrue("a login in progress", f.service.wasResetSince("JSMITH", before));
+        assertTrue(f.repository.find("JSmith").orElseThrow().credentials().isEmpty());
+    }
+
+    @Test
+    public void grantForAnotherSpellingWorks() throws Exception {
+        f = new WebAuthnFixture(PolicySet.parse("{\"version\":1,\"groups\":{\"admins\":{\"requireWebAuthn\":true}}}"), WebAuthnConfig.CounterPolicy.REJECT);
+        String secret = f.service.adminIssueGrant("jsmith", new WebAuthnService.GrantSpec(24, 1, "it"));
+        SoftAuthenticator key = new SoftAuthenticator();
+        BrowserState state = f.ldapLogin("JSmith", List.of("admins"), "none");
+        assertTrue(f.service.verifyRecoverySecret(state, secret));
+        Ceremony create = f.service.startRecoveryEnroll(state, ORIGIN);
+        NextCeremony next = (NextCeremony) f.service.finish(state, ORIGIN, null, "recovery_enroll", create.transactionId(), key.create(create.publicKeyJson(), ORIGIN), "key");
+        FinishResult login = f.service.finish(state, ORIGIN, null, "login", next.ceremony().transactionId(), key.get(next.ceremony().publicKeyJson(), ORIGIN), null);
+        assertEquals("JSmith", f.tokens.peekSession(((SessionIssued) login).token()).orElseThrow().getCanonicalUid());
+    }
+
+    @Test
+    public void resetOfAnUnknownUidSaysSo() throws Exception {
+        f = new WebAuthnFixture();
+        assertFalse(f.service.adminReset("alcie", null, "it").found());
+        assertFalse("a typo leaves no file behind", f.repository.find("alcie").isPresent());
+        f.totpSession("carol", List.of());
+        WebAuthnService.ResetResult sessionsOnly = f.service.adminReset("Carol", null, "it");
+        assertTrue("no keys, but a session", sessionsOnly.found());
+        assertEquals(1, sessionsOnly.endedSessions());
+    }
+
+    @Test
+    public void resetEndsSessionsEvenWhenTheWriteFails() throws Exception {
+        f = new WebAuthnFixture();
+        f.bootstrap("alice", new SoftAuthenticator());
+        String token = f.totpSession("alice", List.of());
+        BrowserState pending = f.ldapLogin("alice", List.of(), "none");
+        com.payneteasy.nginxauth.webauthn.storage.DefaultFileOps files = new com.payneteasy.nginxauth.webauthn.storage.DefaultFileOps();
+        com.payneteasy.nginxauth.webauthn.storage.FileOps broken = new com.payneteasy.nginxauth.webauthn.storage.FileOps() {
+            @Override
+            public void writeAndSync(java.nio.file.Path aFile, byte[] aData) throws java.io.IOException {
+                files.writeAndSync(aFile, aData);
+            }
+
+            @Override
+            public void atomicMove(java.nio.file.Path aFrom, java.nio.file.Path aTo) throws java.io.IOException {
+                files.atomicMove(aFrom, aTo);
+            }
+
+            @Override
+            public void syncDirectory(java.nio.file.Path aDirectory) throws java.io.IOException {
+                throw new java.io.IOException("fsync failed");
+            }
+        };
+        WebAuthnService service = new WebAuthnService(f.config,
+                com.payneteasy.nginxauth.webauthn.storage.FileCredentialRepository.open(f.dir, broken, new com.payneteasy.nginxauth.webauthn.storage.UserLocks()),
+                f.tokens, f.states, f.transactions, f.contexts, f.resolver, f.now::get);
+        try {
+            service.adminReset("alice", null, "it");
+            fail("expected a storage error");
+        } catch (WebAuthnException e) {
+            assertEquals("storage_error", e.reason());
+        }
+        assertFalse(f.tokens.peekSession(token).isPresent());
+        assertEquals(null, pending.preAuth());
+    }
+
+    // ------------------------------------------------------------------ limits and policy
+
+    @Test
+    public void oneUserCannotFillTheTransactionStore() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("mallory", key);
+        String token = f.login("mallory", key);
+        BrowserState first = f.browser();
+        Ceremony evicted = f.service.startStepUp(first, ORIGIN, token, null);
+        BrowserState last = null;
+        Ceremony live = null;
+        for (int i = 0; i < 1200; i++) { // the store holds 1000
+            f.now.incrementAndGet();
+            last = f.browser();
+            live = f.service.startStepUp(last, ORIGIN, token, null);
+        }
+        assertEquals(TransactionStore.MAX_PER_USER, f.transactions.size());
+        try {
+            f.service.finish(first, ORIGIN, token, "step_up", evicted.transactionId(), key.get(evicted.publicKeyJson(), ORIGIN), null);
+            fail("the oldest gives way");
+        } catch (WebAuthnException expected) {
+        }
+        f.bootstrap("alice", new SoftAuthenticator());
+        assertTrue(f.service.finish(last, ORIGIN, token, "step_up", live.transactionId(), key.get(live.publicKeyJson(), ORIGIN), null) instanceof SessionIssued);
+    }
+
+    @Test
+    public void firstKeyNeedsASecretWhenALocationRequiresWebAuthn() throws Exception {
+        for (String rule : new String[]{"\"requireWebAuthn\":true", "\"maxAuthAge\":60"}) {
+            f = new WebAuthnFixture(PolicySet.parse("{\"version\":1,\"locations\":{\"admin\":{" + rule + "}}}"), WebAuthnConfig.CounterPolicy.REJECT);
+            try {
+                f.bootstrap("alice", new SoftAuthenticator());
+                fail("a password alone must not lead to /admin");
+            } catch (WebAuthnException e) {
+                assertEquals("bootstrap_forbidden", e.reason());
+            }
+            f.deleteAll();
+        }
+        f = new WebAuthnFixture(PolicySet.parse("{\"version\":1,\"locations\":{\"app\":{}}}"), WebAuthnConfig.CounterPolicy.REJECT);
+        f.bootstrap("alice", new SoftAuthenticator());
     }
 }

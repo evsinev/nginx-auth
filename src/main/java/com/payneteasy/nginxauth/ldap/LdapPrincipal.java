@@ -4,10 +4,12 @@ import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
 import javax.naming.directory.Attribute;
 import javax.naming.directory.Attributes;
+import javax.naming.directory.InvalidAttributeValueException;
 import javax.naming.directory.NoSuchAttributeException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Result of a full LDAP authentication. {@code canonicalUid} is read from the directory after bind,
@@ -40,13 +42,35 @@ public final class LdapPrincipal {
     }
 
     public static LdapPrincipal fromAttributes(Attributes aAttributes, LdapAttributeNames aNames, long aNow, String aLoginName) throws NamingException {
-        String uid = firstValue(aAttributes.get(aNames.uid()));
+        Attribute uids = aAttributes.get(aNames.uid());
+        if (uids != null && uids.size() > 1) {
+            // the server returns values in any order: the user would be a different one from login to login
+            throw new InvalidAttributeValueException("Attribute " + aNames.uid() + " has several values");
+        }
+        String uid = firstValue(uids);
         if (uid == null || uid.isEmpty()) {
             throw new NoSuchAttributeException("Attribute " + aNames.uid() + " is missing");
         }
         String displayName = firstValue(aAttributes.get(aNames.displayName()));
-        List<String> groups = allValues(aAttributes.get(aNames.groups()));
+        List<String> groups = allValues(groupsAttribute(aAttributes, aNames.groups()));
         return new LdapPrincipal(uid, displayName, groups, aNow, aLoginName);
+    }
+
+    /** Active Directory returns a long list in parts, as {@code memberOf;range=0-1499}. */
+    private static Attribute groupsAttribute(Attributes aAttributes, String aName) throws NamingException {
+        Attribute exact = aAttributes.get(aName);
+        NamingEnumeration<String> ids = aAttributes.getIDs();
+        while (ids.hasMore()) {
+            String id = ids.next();
+            if (id.toLowerCase(Locale.ROOT).startsWith(aName.toLowerCase(Locale.ROOT) + ";range=")) {
+                if (!id.endsWith("-*")) {
+                    // a rule may depend on a group that is not in this part
+                    throw new InvalidAttributeValueException("Attribute " + aName + " is returned in parts");
+                }
+                return aAttributes.get(id);
+            }
+        }
+        return exact;
     }
 
     private static String firstValue(Attribute aAttribute) throws NamingException {

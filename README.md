@@ -197,11 +197,12 @@ After the password the second factor is chosen like this:
 5. otherwise `LDAP_ONLY`.
 
 A failed WebAuthn attempt never falls back to TOTP. Users register keys at `/auth/credentials` after logging
-in. The first key can be registered from any session (bootstrap) unless the user's group requires WebAuthn;
-adding another key or removing one requires confirming with an existing key.
+in. The first key can be registered from any session (bootstrap) unless the user's group **or any location** in
+the policy file requires WebAuthn: such a key would open that location, so it needs an enrollment secret (see
+Recovery). Adding another key or removing one requires confirming with an existing key.
 
-Keys are created with `residentKey=required` and `userVerification=required` (ready for passwordless login
-later). Hardware keys therefore ask for a PIN and use one discoverable-credential slot (YubiKey 5: 25–100
+WebAuthn is a second factor only: the username and password are always checked.
+Keys are created with `residentKey=required` and `userVerification=required`. Hardware keys therefore ask for a PIN and use one discoverable-credential slot (YubiKey 5: 25–100
 slots). Tell hardware key users in advance.
 
 `WEBAUTHN_ENABLED=false` (default) keeps the previous behaviour.
@@ -264,7 +265,7 @@ the login page asks for the security key only (step-up, no password; a new `AUTH
 
 ### Policy file
 
-`WEBAUTHN_POLICY_FILE`, JSON. Unknown keys are an error.
+`WEBAUTHN_POLICY_FILE`, strict JSON. Unknown and repeated keys are an error.
 
 ```json
 {
@@ -280,8 +281,15 @@ the login page asks for the security key only (step-up, no password; a new `AUTH
 }
 ```
 
-Group keys match a `memberOf` value as a full DN (case-insensitive) or as its leftmost `cn`. Nested groups are
-not resolved; group changes apply at the next full login.
+Group keys match a `memberOf` value as a full DN (case-insensitive) or as its leftmost `cn` (`ops`, not `cn=ops`,
+which stops the service at startup). Nested groups are not resolved; group changes apply at the next full login.
+
+Group rules only make the policy stricter, so they do nothing for a user whose groups the directory does not
+show. Check that a user can read their own `LDAP_GROUPS_ATTRIBUTE`; every login without groups is logged as
+`The directory returned no groups`. A login is refused if the directory returns only a part of the list. Where a
+requirement must not depend on groups, put it in `locations`.
+
+With a `locations` section, even an empty one, every policy id from nginx must be known.
 
 | Parameter                       | Meaning                                             | Combination of matching rules |
 |---------------------------------|-----------------------------------------------------|-------------------------------|
@@ -310,7 +318,10 @@ java -jar nginx-auth.jar admin reset alice --grant
 ```
 
 `reset` deletes all keys (the user handle is kept), revokes the old grant, ends all sessions and pending logins
-of the user and optionally issues a new grant. The secret is printed once and never stored or logged. The API
+of the user and optionally issues a new grant. It answers with the number of removed keys and ended sessions, or
+with 404 when nothing is known about the uid. The case of the uid does not matter. The directory is not asked, so
+`grant` accepts any uid and only warns about one it sees for the first time. Sessions end before the keys are
+deleted, also when the deletion fails. The secret is printed once and never stored or logged. The API
 answers 400 and changes nothing if a request has an unknown field or a value of a wrong type.
 
 ### Storage
@@ -333,7 +344,9 @@ logged.
 ### Notes and residual risks
 
 - The password is still typed on every login; a phishing page can capture it even though it cannot finish the login.
-- Policy, credential storage and audit use the LDAP `uid`, not the typed username.
+- Policy, credential storage and audit use the LDAP `uid`, not the typed username. It must be unique, have one value
+  (a login with several is refused) and must not be writable by the users themselves.
+- One user has at most 10 unfinished key operations at a time; a new one replaces the oldest.
 - With `OTP_ENABLED=true` a password change (`/auth/change-password`) needs the TOTP code, as before, unless
   the account (identified by the directory after the old-password bind) already has security keys. A user
   with keys and an *expired* password cannot be identified before the change and still needs the code (or an

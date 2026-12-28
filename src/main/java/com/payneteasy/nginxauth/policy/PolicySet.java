@@ -4,9 +4,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
-import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import com.payneteasy.nginxauth.ldap.GroupNames;
 
+import javax.naming.ldap.LdapName;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,7 +28,7 @@ public final class PolicySet {
 
     public static final String NONE_POLICY_ID = "none";
 
-    public static final PolicySet EMPTY = new PolicySet(Collections.emptyMap(), Collections.emptyMap());
+    public static final PolicySet EMPTY = new PolicySet(Collections.emptyMap(), null);
 
     private static final Pattern POLICY_ID = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
     private static final Set<String> ROOT_KEYS = Set.of("version", "groups", "locations");
@@ -36,9 +37,13 @@ public final class PolicySet {
     private final Map<String, PolicyRule> groups;
     private final Map<String, PolicyRule> locations;
 
+    private final boolean                 locationPolicies;
+
+    /** @param locations null when the file has no such section: then policy ids from nginx are ignored */
     PolicySet(Map<String, PolicyRule> groups, Map<String, PolicyRule> locations) {
         this.groups    = Collections.unmodifiableMap(new LinkedHashMap<>(groups));
-        this.locations = Collections.unmodifiableMap(new LinkedHashMap<>(locations));
+        this.locations = Collections.unmodifiableMap(locations == null ? Map.of() : new LinkedHashMap<>(locations));
+        this.locationPolicies = locations != null;
     }
 
     public static PolicySet load(Path aFile) throws IOException {
@@ -48,9 +53,9 @@ public final class PolicySet {
     public static PolicySet parse(String aJson) {
         JsonElement rootElement;
         try {
-            rootElement = JsonParser.parseString(aJson);
-        } catch (JsonParseException e) {
-            throw new IllegalArgumentException("Policy file is not valid JSON");
+            rootElement = StrictJson.parse(aJson);
+        } catch (IOException | JsonParseException | IllegalStateException e) {
+            throw new IllegalArgumentException("Policy file is not valid JSON: " + e.getMessage());
         }
         if (!rootElement.isJsonObject()) {
             throw new IllegalArgumentException("Policy file must be a JSON object");
@@ -64,6 +69,7 @@ public final class PolicySet {
 
         Map<String, PolicyRule> groups = parseRules(root.get("groups"), "groups");
         Map<String, PolicyRule> locations = parseRules(root.get("locations"), "locations");
+        groups.keySet().forEach(PolicySet::checkGroup);
         for (String id : locations.keySet()) {
             if (!POLICY_ID.matcher(id).matches()) {
                 throw new IllegalArgumentException("Invalid location policy id: " + id);
@@ -72,7 +78,7 @@ public final class PolicySet {
                 throw new IllegalArgumentException("Location policy id 'none' is reserved");
             }
         }
-        return new PolicySet(groups, locations);
+        return new PolicySet(groups, root.has("locations") ? locations : null);
     }
 
     private static Map<String, PolicyRule> parseRules(JsonElement aElement, String aSection) {
@@ -91,9 +97,22 @@ public final class PolicySet {
             if (!entry.getValue().isJsonObject()) {
                 throw new IllegalArgumentException(aSection + "." + key + " must be an object");
             }
-            rules.put(key, parseRule(entry.getValue().getAsJsonObject(), aSection + "." + key));
+            if (rules.put(key, parseRule(entry.getValue().getAsJsonObject(), aSection + "." + key)) != null) {
+                throw new IllegalArgumentException("Duplicate key '" + key + "' in " + aSection);
+            }
         }
         return rules;
+    }
+
+    /** A key that can never match a group would silently leave the group without its rule. */
+    private static void checkGroup(String aKey) {
+        if (aKey.indexOf('=') < 0) {
+            return;
+        }
+        LdapName dn = GroupNames.parseDn(aKey);
+        if (dn == null || dn.size() < 2) {
+            throw new IllegalArgumentException("groups." + aKey + ": use the full DN of the group or its name without 'cn='");
+        }
     }
 
     private static PolicyRule parseRule(JsonObject aRule, String aPath) {
@@ -175,11 +194,15 @@ public final class PolicySet {
     }
 
     public boolean locationPoliciesEnabled() {
-        return !locations.isEmpty();
+        return locationPolicies;
+    }
+
+    public boolean anyLocationRequiresWebAuthn() {
+        return locations.values().stream().anyMatch(PolicyRule::hasWebAuthnRequirement);
     }
 
     public boolean hasWebAuthnRequirements() {
         return groups.values().stream().anyMatch(PolicyRule::hasWebAuthnRequirement)
-                || locations.values().stream().anyMatch(PolicyRule::hasWebAuthnRequirement);
+                || anyLocationRequiresWebAuthn();
     }
 }
