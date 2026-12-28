@@ -4,6 +4,7 @@ import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
 import javax.naming.directory.Attribute;
 import javax.naming.directory.Attributes;
+import javax.naming.directory.NoSuchAttributeException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -41,7 +42,7 @@ public final class LdapPrincipal {
     public static LdapPrincipal fromAttributes(Attributes aAttributes, LdapAttributeNames aNames, long aNow, String aLoginName) throws NamingException {
         String uid = firstValue(aAttributes.get(aNames.uid()));
         if (uid == null || uid.isEmpty()) {
-            throw new NamingException("Attribute " + aNames.uid() + " is missing");
+            throw new NoSuchAttributeException("Attribute " + aNames.uid() + " is missing");
         }
         String displayName = firstValue(aAttributes.get(aNames.displayName()));
         List<String> groups = allValues(aAttributes.get(aNames.groups()));

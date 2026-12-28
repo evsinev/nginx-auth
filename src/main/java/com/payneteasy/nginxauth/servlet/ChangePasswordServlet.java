@@ -2,6 +2,8 @@ package com.payneteasy.nginxauth.servlet;
 
 import com.payneteasy.nginxauth.AppContext;
 import com.payneteasy.nginxauth.service.ChangePasswordException;
+import com.payneteasy.nginxauth.service.DirectoryUnavailableException;
+import com.payneteasy.nginxauth.service.PasswordChangeOutcomeUnknownException;
 import com.payneteasy.nginxauth.util.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +39,11 @@ public class ChangePasswordServlet extends LoginFormServlet {
 
         try {
             theAuthService.changePassword(aUsername, aCurrentPassword, password_1);
+        } catch (PasswordChangeOutcomeUnknownException e) {
+            revokeSessions(aUsername);
+            throw new ChangePasswordException(PasswordChangeOutcomeUnknownException.USER_MESSAGE);
+        } catch (DirectoryUnavailableException e) {
+            throw new ChangePasswordException(DirectoryUnavailableException.USER_MESSAGE);
         } catch (AuthenticationException e) {
             LOG.error("Could not change password", e);
             throw new ChangePasswordException("Could not change password");

@@ -618,6 +618,33 @@ public class WebAuthnHttpTest {
     }
 
     @Test
+    public void directoryOutageDoesNotLockUsers() throws Exception {
+        start(null, true);
+        server.user("wa-outage", "pw");
+        server.totpUsers.put("wa-outage", true);
+        server.ldapDown = true;
+        for (int i = 0; i < 5; i++) {
+            Browser browser = browser();
+            assertTrue("attempt " + i, login(browser, "back=%2Fapp", "wa-outage", "pw", TestServer.TOTP_CODE).body.contains("temporarily unavailable"));
+        }
+        server.ldapDown = false;
+        Browser old = browser();
+        assertEquals(302, login(old, "back=%2Fapp", "wa-outage", "pw", TestServer.TOTP_CODE).status);
+
+        server.changeDown = true;
+        Browser owner = browser();
+        Map<String, String> change = form("j_username", "wa-outage", "j_password", "pw", "j_code", TestServer.TOTP_CODE, "j_password_new_1", "pw2",
+                "j_password_new_2", "pw2", "j_csrf", owner.get("/auth?back=%2Fapp").csrf(), "back", "/app");
+        assertTrue(owner.postForm("/auth/change-password", change).body.contains("temporarily unavailable"));
+        assertEquals("nothing was changed", 200, old.get("/auth/nginx-auth-request-check", Map.of("X-Policy-Id", "none")).status);
+        server.changeDown = false;
+        server.loseChangeAnswer = true;
+        assertTrue(owner.postForm("/auth/change-password", change).body.contains("did not answer"));
+        assertTrue("a long page URL still gives a usable form", browser().get("/auth?back=/" + "a".repeat(2100)).body.contains("name=\"back\" value=\"/\""));
+        assertEquals("the change may have happened", 401, old.get("/auth/nginx-auth-request-check", Map.of("X-Policy-Id", "none")).status);
+    }
+
+    @Test
     public void logoutAndResetStopLoginThatHasJustArrived() throws Exception {
         start(null, true);
         for (String variant : new String[]{"login-reset", "login-logout", "change-password-reset", "change-password-logout"}) {

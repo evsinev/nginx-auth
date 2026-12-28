@@ -10,6 +10,7 @@ import com.payneteasy.nginxauth.service.impl.OneTimePasswordServiceImpl;
 import com.payneteasy.nginxauth.service.impl.TokenManagerImpl;
 import com.payneteasy.nginxauth.util.SettingsManager;
 import com.payneteasy.nginxauth.webauthn.WebAuthnConfig;
+import com.payneteasy.nginxauth.webauthn.LoginRevocations;
 import com.payneteasy.nginxauth.webauthn.WebAuthnContext;
 import com.payneteasy.nginxauth.webauthn.storage.StorageException;
 
@@ -24,6 +25,7 @@ public final class AppContext {
     private final ITokenManager           tokens;
     private final INonceManager           nonces;
     private final WebAuthnContext         webauthn;
+    private final LoginRevocations        loginRevocations = new LoginRevocations();
 
     public AppContext(boolean aOtpEnabled, IAuthService aAuthService, IOneTimePasswordService aOtpService, ITokenManager aTokens,
                       INonceManager aNonces, WebAuthnContext aWebauthn) {
@@ -66,6 +68,11 @@ public final class AppContext {
 
     public INonceManager nonces() {
         return nonces;
+    }
+
+    /** Used by the login without WebAuthn; {@code WebAuthnService} keeps its own. */
+    public LoginRevocations loginRevocations() {
+        return loginRevocations;
     }
 
     public WebAuthnContext webauthn() {

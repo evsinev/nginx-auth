@@ -1,5 +1,6 @@
 package com.payneteasy.nginxauth.service.impl;
 
+import com.payneteasy.nginxauth.ldap.LoginNames;
 import com.payneteasy.nginxauth.util.SettingsManager;
 
 import java.util.Arrays;
@@ -48,6 +49,7 @@ public class RateLimiter {
     private final int[] delaysSeconds;
     private final long lockoutMillis;
     private final long failureWindowMillis;
+    private final long ipWindowMillis;
     private final LongSupplier clock;
     private final Sleeper sleeper;
     private final Semaphore delaySlots;
@@ -79,37 +81,77 @@ public class RateLimiter {
         this.lockoutMillis = lockoutMillis;
         // a bucket forgotten before its lockout ends would end the lockout
         this.failureWindowMillis = Math.max(failureWindowMillis, lockoutMillis);
+        this.ipWindowMillis = failureWindowMillis;
         this.clock = clock;
         this.sleeper = sleeper;
         this.delaySlots = new Semaphore(maxConcurrentDelays);
     }
 
+    /**
+     * Reserves an attempt before the password is checked: attempts in progress count against the limit, so parallel
+     * guesses cannot outrun the counter. The caller must close the attempt; one that is closed without an outcome
+     * (the password was not checked) is not counted.
+     */
     public Attempt begin(String ip, String username) {
         long now = clock.getAsLong();
         purgeExpired(now);
 
-        Bucket user = live(userKey(username), now);
-        int credFailures = user == null ? 0 : user.failures;
-        long credLastFailureAt = user == null ? 0L : user.lastFailureAt;
-
-        Bucket ipBucket = ip == null ? null : live(ipKey(ip), now);
-        int ipFailures = ipBucket == null ? 0 : ipBucket.failures;
-        long ipLastFailureAt = ipBucket == null ? 0L : ipBucket.lastFailureAt;
-
-        boolean denied = false;
-        if (credFailures >= maxFailures && now - credLastFailureAt < lockoutMillis) {
-            denied = true;
+        String userKey = userKey(username);
+        String ipKey = ip == null ? null : ipKey(ip);
+        int failures = reserve(userKey, now);
+        if (failures >= 0 && ipKey != null && reserve(ipKey, now) < 0) {
+            release(userKey);
+            failures = -1;
         }
-        if (ipFailures >= ipMaxFailures && now - ipLastFailureAt < lockoutMillis) {
-            denied = true;
-        }
+        boolean denied = failures < 0;
+        return new Attempt(userKey, ipKey, denied, denied || failures >= maxFailures ? 0L : delayMillisFor(failures));
+    }
 
-        long delayMillis = 0L;
-        if (!denied && credFailures < maxFailures) {
-            delayMillis = delayMillisFor(credFailures);
-        }
+    /** @return failures counted so far, or -1 when the attempt is refused */
+    private int reserve(String key, long now) {
+        int[] failures = {-1};
+        buckets.compute(key, (k, stored) -> {
+            Bucket bucket = current(k, stored, now);
+            int limit = isIp(k) ? ipMaxFailures : maxFailures;
+            boolean allowed = bucket.failures < limit
+                    ? bucket.failures + bucket.inFlight < limit
+                    // after a lockout one attempt per lockout interval
+                    : bucket.inFlight == 0 && now - bucket.lastFailureAt >= lockoutMillis;
+            if (!allowed) {
+                return bucket;
+            }
+            failures[0] = bucket.failures;
+            return bucket.withInFlight(1);
+        });
+        return failures[0];
+    }
 
-        return new Attempt(ip, username, denied, delayMillis);
+    private void release(String key) {
+        buckets.computeIfPresent(key, (k, bucket) -> bucket.withInFlight(-1).orNull());
+    }
+
+    /** The bucket without failures that no longer matter. */
+    private Bucket current(String key, Bucket bucket, long now) {
+        if (bucket == null) {
+            return Bucket.EMPTY;
+        }
+        if (bucket.failures == 0 || !isExpired(key, bucket, now)) {
+            return bucket;
+        }
+        return new Bucket(0, 0L, 0L, bucket.inFlight);
+    }
+
+    /**
+     * A user counter lives until it is idle for the whole window, like the one in LDAP. An address is shared by many
+     * people and never becomes idle, so its window is fixed and a lockout starts the count anew.
+     */
+    private boolean isExpired(String key, Bucket bucket, long now) {
+        if (!isIp(key)) {
+            return now - bucket.lastFailureAt >= failureWindowMillis;
+        }
+        return bucket.failures >= ipMaxFailures
+                ? now - bucket.lastFailureAt >= lockoutMillis
+                : now - bucket.firstFailureAt >= ipWindowMillis;
     }
 
     /**
@@ -121,16 +163,13 @@ public class RateLimiter {
     public boolean beginCode(String username) {
         long now = clock.getAsLong();
         boolean[] allowed = new boolean[1];
-        buckets.compute(codeKey(username), (k, bucket) -> {
-            if (bucket == null || now - bucket.lastFailureAt >= failureWindowMillis) {
-                allowed[0] = true;
-                return new Bucket(1, now);
-            }
+        buckets.compute(codeKey(username), (k, stored) -> {
+            Bucket bucket = current(k, stored, now);
             if (bucket.failures >= maxFailures && now - bucket.lastFailureAt < lockoutMillis) {
                 return bucket;
             }
             allowed[0] = true;
-            return new Bucket(bucket.failures + 1, now);
+            return bucket.withFailure(now);
         });
         return allowed[0];
     }
@@ -139,16 +178,18 @@ public class RateLimiter {
         buckets.remove(codeKey(username));
     }
 
-    public final class Attempt {
-        private final String ip;
-        private final String username;
-        private boolean denied;
+    public final class Attempt implements AutoCloseable {
+        private final String userKey;
+        private final String ipKey;
         private final long delayMillis;
+        private boolean denied;
+        private boolean reserved;
 
-        private Attempt(String ip, String username, boolean denied, long delayMillis) {
-            this.ip = ip;
-            this.username = username;
+        private Attempt(String userKey, String ipKey, boolean denied, long delayMillis) {
+            this.userKey = userKey;
+            this.ipKey = ipKey;
             this.denied = denied;
+            this.reserved = !denied;
             this.delayMillis = delayMillis;
         }
 
@@ -178,19 +219,47 @@ public class RateLimiter {
             }
         }
 
+        /** The first outcome counts; later ones are ignored. */
         public void failed() {
-            recordFailure(ip, username);
+            settle(true, true);
         }
 
         public void succeeded() {
-            recordSuccess(username);
+            settle(false, false);
         }
 
         /** The password was right, the verification code was not: only the address is charged here, see {@link #beginCode}. */
         public void codeFailed() {
-            recordSuccess(username);
-            if (ip != null) {
-                bump(ipKey(ip), clock.getAsLong());
+            settle(false, true);
+        }
+
+        private void settle(boolean userFailed, boolean ipFailed) {
+            if (!reserved) {
+                return;
+            }
+            reserved = false;
+            long now = clock.getAsLong();
+            buckets.computeIfPresent(userKey, (k, bucket) -> (userFailed
+                    ? current(k, bucket, now).withFailure(now)
+                    : new Bucket(0, 0L, 0L, bucket.inFlight)).withInFlight(-1).orNull());
+            if (ipKey != null) {
+                buckets.computeIfPresent(ipKey, (k, bucket) -> {
+                    Bucket current = current(k, bucket, now);
+                    return (ipFailed ? current.withFailure(now) : current).withInFlight(-1).orNull();
+                });
+            }
+        }
+
+        /** Gives the reservation back when the password was not checked. */
+        @Override
+        public void close() {
+            if (!reserved) {
+                return;
+            }
+            reserved = false;
+            release(userKey);
+            if (ipKey != null) {
+                release(ipKey);
             }
         }
     }
@@ -224,42 +293,6 @@ public class RateLimiter {
         return buckets.size();
     }
 
-    private void recordFailure(String ip, String username) {
-        long now = clock.getAsLong();
-        bump(userKey(username), now);
-        if (ip != null) {
-            bump(ipKey(ip), now);
-        }
-    }
-
-    private void recordSuccess(String username) {
-        buckets.remove(userKey(username));
-    }
-
-    private void bump(String key, long now) {
-        buckets.compute(key, (k, bucket) -> {
-            if (bucket == null || now - bucket.lastFailureAt >= failureWindowMillis) {
-                return new Bucket(1, now);
-            }
-            return new Bucket(bucket.failures + 1, now);
-        });
-    }
-
-    private Bucket live(String key, long now) {
-        if (key == null) {
-            return null;
-        }
-        Bucket bucket = buckets.get(key);
-        if (bucket == null) {
-            return null;
-        }
-        if (now - bucket.lastFailureAt >= failureWindowMillis) {
-            buckets.remove(key, bucket);
-            return null;
-        }
-        return bucket;
-    }
-
     private long delayMillisFor(int failures) {
         if (delaysSeconds.length == 0) {
             return 0L;
@@ -273,28 +306,55 @@ public class RateLimiter {
             return;
         }
         lastPurgeAt = now;
-        buckets.entrySet().removeIf(entry -> now - entry.getValue().lastFailureAt >= failureWindowMillis);
+        for (String key : buckets.keySet()) {
+            buckets.computeIfPresent(key, (k, bucket) -> current(k, bucket, now).orNull());
+        }
     }
 
+    // spellings LDAP binds to one entry share a counter, whoever calls
     private static String userKey(String username) {
-        return "user:" + username;
+        return "user:" + LoginNames.normalize(username);
     }
 
     private static String codeKey(String username) {
-        return "code:" + username;
+        return "code:" + LoginNames.normalize(username);
     }
 
     private static String ipKey(String ip) {
-        return "ip:" + ip;
+        return IP_PREFIX + ip;
     }
 
-    private static final class Bucket {
-        private final int failures;
-        private final long lastFailureAt;
+    private static boolean isIp(String key) {
+        return key.startsWith(IP_PREFIX);
+    }
 
-        private Bucket(int failures, long lastFailureAt) {
+    private static final String IP_PREFIX = "ip:";
+
+    private static final class Bucket {
+        private static final Bucket EMPTY = new Bucket(0, 0L, 0L, 0);
+
+        private final int failures;
+        private final long firstFailureAt;
+        private final long lastFailureAt;
+        private final int inFlight;
+
+        private Bucket(int failures, long firstFailureAt, long lastFailureAt, int inFlight) {
             this.failures = failures;
+            this.firstFailureAt = firstFailureAt;
             this.lastFailureAt = lastFailureAt;
+            this.inFlight = inFlight;
+        }
+
+        private Bucket withFailure(long now) {
+            return new Bucket(failures + 1, failures == 0 ? now : firstFailureAt, now, inFlight);
+        }
+
+        private Bucket withInFlight(int delta) {
+            return new Bucket(failures, firstFailureAt, lastFailureAt, inFlight + delta);
+        }
+
+        private Bucket orNull() {
+            return failures == 0 && inFlight == 0 ? null : this;
         }
     }
 }

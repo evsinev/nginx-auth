@@ -4,6 +4,7 @@ import com.payneteasy.nginxauth.AppContext;
 import com.payneteasy.nginxauth.service.*;
 import com.payneteasy.nginxauth.service.impl.RateLimiter;
 import com.payneteasy.nginxauth.util.*;
+import com.payneteasy.nginxauth.webauthn.LoginRevocations;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,6 +31,7 @@ public class LoginFormServlet extends HttpServlet {
         theTokenManager = aApp.tokens();
         theNonceManager = aApp.nonces();
         theOtpEnabled   = aApp.otpEnabled();
+        theLoginRevocations = aApp.loginRevocations();
         theWebAuthnFlow = aApp.webauthn() == null ? null : new WebAuthnLoginFlow(new WebAuthnWeb(aApp));
     }
 
@@ -51,11 +53,7 @@ public class LoginFormServlet extends HttpServlet {
             showErrorForm(aResponse, "", "", "Back url is empty");
             return;
         }
-        if (tooLong(backRaw, MAX_BACK)) {
-            showErrorForm(aResponse, "", "", "Bad back url");
-            return;
-        }
-        Optional<String> backOpt = BackUrl.normalize(backRaw);
+        Optional<String> backOpt = BackUrl.fromParameter(backRaw, MAX_BACK);
         if (!backOpt.isPresent()) {
             showErrorForm(aResponse, "", "", "Bad back url");
             return;
@@ -93,7 +91,16 @@ public class LoginFormServlet extends HttpServlet {
             return;
         }
 
-        RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username);
+        // read before the bind: a password change after this point makes this request unable to get a session
+        long generation = theLoginRevocations.current(username);
+
+        try (RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username)) {
+            login(aRequest, aResponse, attempt, generation, backUrl, username, password, otp);
+        }
+    }
+
+    private void login(HttpServletRequest aRequest, HttpServletResponse aResponse, RateLimiter.Attempt attempt, long aGeneration,
+                       String backUrl, String username, String password, String otp) throws IOException {
         attempt.awaitDelay();
         if (attempt.denied()) {
             LOG.warn("Login throttled [user:{}]", username);
@@ -130,8 +137,15 @@ public class LoginFormServlet extends HttpServlet {
 
             attempt.succeeded();
 
+            long generation = isChangePassword() ? revokeSessions(username) : aGeneration;
+            String token = theLoginRevocations.publishIf(username, generation, () -> theTokenManager.createToken(username));
+            if (token == null) {
+                showErrorForm(aResponse, backUrl, username, "Your password was changed. Please log in again.");
+                return;
+            }
+
             CookiesManager cookies = new CookiesManager(aRequest, aResponse);
-            cookies.add(SettingsManager.getTokenCookieName(), theTokenManager.createToken(username));
+            cookies.add(SettingsManager.getTokenCookieName(), token);
             cookies.addAssignedMarker(SettingsManager.getTokenCookieAssignedName(), System.currentTimeMillis() + "");
             aResponse.sendRedirect(backUrl);
 
@@ -143,11 +157,22 @@ public class LoginFormServlet extends HttpServlet {
             LOG.warn("User {} must change password", username);
             showChangePasswordForm(aResponse, backUrl, username, "User must change password");
 
+        } catch (DirectoryUnavailableException e) {
+            LOG.error("User {} login failed: {}", username, e.getExplanation());
+            showErrorForm(aResponse, backUrl, username, DirectoryUnavailableException.USER_MESSAGE);
+
         } catch (Exception e) {
             LOG.error("User "+username+" login failed", e);
             attempt.failed();
             showErrorForm(aResponse, backUrl, username, "Authentication failed");
         }
+    }
+
+    /** A token stolen before a password change must not outlive it. */
+    long revokeSessions(String aUsername) {
+        long generation = theLoginRevocations.bump(aUsername);
+        theTokenManager.invalidateByLoginName(aUsername);
+        return generation;
     }
 
     static boolean tooLong(String value, int max) {
@@ -203,6 +228,7 @@ public class LoginFormServlet extends HttpServlet {
     final IAuthService theAuthService;
     private final ITokenManager theTokenManager;
     private final INonceManager theNonceManager;
+    private final LoginRevocations theLoginRevocations;
     private final boolean theOtpEnabled;
     private final WebAuthnLoginFlow theWebAuthnFlow;
 

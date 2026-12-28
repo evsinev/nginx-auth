@@ -1,6 +1,7 @@
 package com.payneteasy.nginxauth.servlet.api;
 
 import com.google.gson.Gson;
+import com.payneteasy.nginxauth.service.DirectoryUnavailableException;
 import com.payneteasy.nginxauth.service.IAuthService;
 import com.payneteasy.nginxauth.service.UserMustChangePasswordException;
 import com.payneteasy.nginxauth.service.impl.RateLimiter;
@@ -52,22 +53,25 @@ public class ApiCheckUsernamePasswordServlet extends HttpServlet {
         }
 
         String username = checkRequest.getUsername();
-        RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username);
-        attempt.awaitDelay();
-        if (attempt.denied()) {
-            api.writeError(429, "Too many attempts");
-            return;
-        }
+        try (RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username)) {
+            attempt.awaitDelay();
+            if (attempt.denied()) {
+                api.writeError(429, "Too many attempts");
+                return;
+            }
 
-        try {
-            authService.authenticate(username, checkRequest.getPassword(), true);
-            attempt.succeeded();
-            api.writeSuccessResponse(username);
-        } catch (AuthenticationException e) {
-            attempt.failed();
-            api.writeError(401, "Authentication failed", e);
-        } catch (UserMustChangePasswordException e) {
-            api.writeError(403, "User must change password", e);
+            try {
+                authService.authenticate(username, checkRequest.getPassword(), true);
+                attempt.succeeded();
+                api.writeSuccessResponse(username);
+            } catch (DirectoryUnavailableException e) {
+                api.writeError(503, "Directory is unavailable", e);
+            } catch (AuthenticationException e) {
+                attempt.failed();
+                api.writeError(401, "Authentication failed", e);
+            } catch (UserMustChangePasswordException e) {
+                api.writeError(403, "User must change password", e);
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.payneteasy.nginxauth.servlet;
 
 import com.payneteasy.nginxauth.AppContext;
+import com.payneteasy.nginxauth.util.BackUrl;
 import com.payneteasy.nginxauth.util.HttpRequestUtil;
 import com.payneteasy.nginxauth.util.SettingsManager;
 import org.slf4j.Logger;
@@ -38,7 +39,7 @@ public class CheckAccessServlet extends HttpServlet {
         switch (result.outcome()) {
             case ALLOW -> aResponse.setHeader(X_ACCEL_REDIRECT, createInternalUriRedirect(aRequest));
             case FORBIDDEN -> aResponse.sendError(HttpServletResponse.SC_FORBIDDEN);
-            case LOGIN -> aResponse.sendRedirect(createRedirectUrlToAuth(back, result.contextId()));
+            case LOGIN -> aResponse.sendRedirect(createRedirectUrlToAuth(BackUrl.fromRequestUri(back, LoginFormServlet.MAX_BACK), result.contextId()));
         }
     }
 

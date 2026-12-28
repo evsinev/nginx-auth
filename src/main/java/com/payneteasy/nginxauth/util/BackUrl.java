@@ -18,8 +18,17 @@ public final class BackUrl {
      * not a safe local URL (or is too long), the user returns to the site root instead of being unable to log in.
      */
     public static String fromRequestUri(String aRaw, int aMaxLength) {
-        if (aRaw == null) {
-            return "/";
+        return encoded(aRaw, aMaxLength).orElse("/");
+    }
+
+    /** Back URL from a request parameter: the same characters are encoded, an unsafe value is refused. */
+    public static Optional<String> fromParameter(String aRaw, int aMaxLength) {
+        return encoded(aRaw, aMaxLength);
+    }
+
+    private static Optional<String> encoded(String aRaw, int aMaxLength) {
+        if (aRaw == null || aRaw.length() > aMaxLength) {
+            return Optional.empty();
         }
         StringBuilder sb = new StringBuilder(aRaw.length());
         boolean query = false;
@@ -36,7 +45,21 @@ public final class BackUrl {
                 sb.appendCodePoint(c);
             }
         }
-        return sb.length() > aMaxLength ? "/" : normalize(sb.toString()).orElse("/");
+        return sb.length() > aMaxLength ? Optional.empty() : normalize(sb.toString());
+    }
+
+    /**
+     * Jetty resolves dot segments in a redirect target, so {@code /.//evil.com} would leave as {@code //evil.com},
+     * another host for the browser, and {@code /../x} would throw. Browsers never send such paths.
+     */
+    private static boolean hasDotSegment(String aPath) {
+        for (String segment : aPath.split("/")) {
+            String name = segment.split(";", 2)[0].replaceAll("(?i)%2e", ".");
+            if (name.equals(".") || name.equals("..")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isHex(char aChar) {
@@ -64,7 +87,7 @@ public final class BackUrl {
             if (uri.getScheme() != null || uri.getRawAuthority() != null) {
                 return Optional.empty();
             }
-            return Optional.of(raw);
+            return hasDotSegment(uri.getRawPath()) ? Optional.empty() : Optional.of(raw);
         } catch (IllegalArgumentException e) {
             return Optional.empty();
         }

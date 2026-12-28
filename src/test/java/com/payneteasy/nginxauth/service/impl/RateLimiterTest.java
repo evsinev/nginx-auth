@@ -151,7 +151,6 @@ public class RateLimiterTest {
         AtomicLong now = new AtomicLong(1_000L);
         RateLimiter limiter = defaultLimiter(now);
         limiter.begin("1.1.1.1", "alice").failed();
-        limiter.begin("1.1.1.1", "alice").failed();
         limiter.begin("1.1.1.1", "alice").succeeded();
 
         RateLimiter.Attempt sameIp = limiter.begin("1.1.1.1", "alice");
@@ -195,6 +194,9 @@ public class RateLimiterTest {
         RateLimiter.Attempt third = limiter.begin(null, "alice");
         assertTrue(third.denied());
         third.succeeded();
+        assertTrue("a refused attempt has no outcome", limiter.begin(null, "alice").denied());
+        now.addAndGet(300_000L);
+        limiter.begin(null, "alice").succeeded();
         RateLimiter.Attempt afterSuccess = limiter.begin(null, "alice");
         assertFalse(afterSuccess.denied());
         assertEquals(0L, afterSuccess.delayMillis());
@@ -215,13 +217,14 @@ public class RateLimiterTest {
                 }
         );
         limiter.begin("1.1.1.1", "alice").failed();
+        limiter.begin("1.1.1.1", "bob").failed();
         RateLimiter.Attempt first = limiter.begin("1.1.1.1", "alice");
         assertEquals(2_000L, first.delayMillis());
         Thread sleeper = new Thread(first::awaitDelay);
         sleeper.start();
         assertTrue(inSleep.await(5, TimeUnit.SECONDS));
 
-        RateLimiter.Attempt second = limiter.begin("1.1.1.1", "alice");
+        RateLimiter.Attempt second = limiter.begin("1.1.1.1", "bob");
         assertEquals(2_000L, second.delayMillis());
         second.awaitDelay();
         assertTrue(second.denied());
@@ -229,6 +232,120 @@ public class RateLimiterTest {
         finishSleep.countDown();
         sleeper.join(5_000L);
         assertFalse(first.denied());
+    }
+
+    @Test
+    public void attemptsInProgressCountAgainstTheLimit() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        RateLimiter.Attempt first = limiter.begin("1.1.1.1", "alice");
+        RateLimiter.Attempt second = limiter.begin("1.1.1.1", "alice");
+        assertFalse(first.denied());
+        assertFalse(second.denied());
+        assertTrue("no outcome yet, but both guesses may be wrong", limiter.begin("1.1.1.1", "alice").denied());
+        first.failed();
+        second.failed();
+        second.failed();
+
+        // after the lockout one guess per interval, not one per parallel request
+        now.addAndGet(300_000L);
+        RateLimiter.Attempt next = limiter.begin("1.1.1.1", "alice");
+        assertFalse(next.denied());
+        assertTrue(limiter.begin("1.1.1.1", "alice").denied());
+        next.succeeded();
+        assertFalse(limiter.begin("1.1.1.1", "alice").denied());
+    }
+
+    @Test
+    public void attemptWithoutOutcomeIsNotCounted() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        for (int i = 0; i < 50; i++) {
+            try (RateLimiter.Attempt attempt = limiter.begin("1.1.1.1", "alice")) {
+                assertFalse("attempt " + i, attempt.denied());
+                assertEquals(0L, attempt.delayMillis());
+            }
+        }
+        assertEquals("nothing is left behind", 0, limiter.size());
+        RateLimiter.Attempt settled = limiter.begin("1.1.1.1", "alice");
+        settled.failed();
+        settled.close();
+        assertEquals("closing does not undo a failure", 2_000L, limiter.begin("1.1.1.1", "alice").delayMillis());
+    }
+
+    @Test
+    public void parallelAttemptsFromOneAddressAreLimited() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        for (int i = 0; i < 20; i++) {
+            assertFalse(limiter.begin("1.1.1.1", "user" + i).denied());
+        }
+        assertTrue(limiter.begin("1.1.1.1", "user20").denied());
+        assertFalse("a refusal by address leaves no trace on the user", limiter.begin("2.2.2.2", "user20").denied());
+        assertFalse(limiter.begin("2.2.2.2", "user20").denied());
+    }
+
+    @Test
+    public void spellingsOfOneLoginShareTheCounters() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        limiter.begin("1.1.1.1", "Alice").failed();
+        limiter.begin("1.1.1.1", " aLICE ").failed();
+        assertTrue(limiter.begin("1.1.1.1", "alice").denied());
+        assertTrue(limiter.beginCode("Alice"));
+        assertTrue(limiter.beginCode("ALICE"));
+        assertFalse(limiter.beginCode("alice"));
+    }
+
+    @Test
+    public void sharedAddressIsNotLockedByRareTypos() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        for (int i = 0; i < 100; i++) { // one typo a minute: 15 in a window, never 20
+            RateLimiter.Attempt attempt = limiter.begin("1.1.1.1", "user" + i);
+            assertFalse("typo " + i, attempt.denied());
+            attempt.failed();
+            now.addAndGet(60_000L);
+        }
+    }
+
+    @Test
+    public void addressWindowMayBeShorterThanTheLockout() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = new RateLimiter(5, 20, new int[]{0}, 900_000L, 300_000L, 32, now::get, millis -> { });
+        for (int i = 0; i < 40; i++) { // 10 in every window
+            RateLimiter.Attempt attempt = limiter.begin("1.1.1.1", "user" + i);
+            assertFalse("typo " + i, attempt.denied());
+            attempt.failed();
+            now.addAndGet(30_000L);
+        }
+    }
+
+    @Test
+    public void addressStartsAnewAfterItsLockout() {
+        AtomicLong now = new AtomicLong(1_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        for (int i = 0; i < 20; i++) {
+            limiter.begin("1.1.1.1", "user" + i).failed();
+        }
+        now.addAndGet(299_999L);
+        assertTrue(limiter.begin("1.1.1.1", "other").denied());
+        now.addAndGet(1L);
+        limiter.begin("1.1.1.1", "other").failed();
+        assertFalse("one typo does not lock the address again", limiter.begin("1.1.1.1", "another").denied());
+    }
+
+    @Test
+    public void purgeKeepsAttemptsInProgress() {
+        AtomicLong now = new AtomicLong(100_000L);
+        RateLimiter limiter = defaultLimiter(now);
+        RateLimiter.Attempt slow = limiter.begin("1.1.1.1", "alice");
+        limiter.begin("1.1.1.1", "alice");
+        now.addAndGet(60_000L);
+        limiter.begin("2.2.2.2", "bob").close();
+        assertTrue(limiter.begin("1.1.1.1", "alice").denied());
+        slow.close();
+        assertFalse(limiter.begin("1.1.1.1", "alice").denied());
     }
 
     @Test
