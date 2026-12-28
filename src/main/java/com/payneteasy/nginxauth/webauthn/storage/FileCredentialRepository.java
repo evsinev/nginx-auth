@@ -1,5 +1,7 @@
 package com.payneteasy.nginxauth.webauthn.storage;
 
+import com.payneteasy.nginxauth.ldap.Uids;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,7 +18,6 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -45,6 +46,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
     private final UserLocks locks;
     private final SecureRandom random = new SecureRandom();
 
+    /** by {@link Uids#key}; a record keeps the spelling it was created with, which is also its file name */
     private final ConcurrentHashMap<String, UserRecord> cache = new ConcurrentHashMap<>();
     private final Object                indexLock         = new Object();
     private final Map<String, String>   credentialOwners  = new HashMap<>();
@@ -83,7 +85,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
         if (aUid == null) {
             return Optional.empty();
         }
-        return Optional.ofNullable(cache.get(aUid));
+        return Optional.ofNullable(cache.get(Uids.key(aUid)));
     }
 
     @Override
@@ -94,7 +96,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
                 return Optional.empty();
             }
             // a reservation without a saved record is not an owner yet
-            UserRecord record = cache.get(owner);
+            UserRecord record = cache.get(Uids.key(owner));
             if (record == null || record.find(aCredentialId).isEmpty()) {
                 return Optional.empty();
             }
@@ -106,7 +108,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
     public Optional<String> uidForUserHandle(String aUserHandle) {
         synchronized (indexLock) {
             String owner = userHandleOwners.get(aUserHandle);
-            if (owner == null || !cache.containsKey(owner)) {
+            if (owner == null || !cache.containsKey(Uids.key(owner))) {
                 return Optional.empty();
             }
             return Optional.of(owner);
@@ -137,7 +139,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
             throw new StorageException("Credential record is too large");
         }
 
-        UserRecord old = cache.get(uid);
+        UserRecord old = cache.get(Uids.key(uid));
         Set<String> oldIds = old == null ? Set.of() : credentialIds(old);
         Set<String> newIds = credentialIds(aRecord);
         Set<String> added = new HashSet<>(newIds);
@@ -165,7 +167,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
             throw new StorageException("Can't rename credential file", e);
         }
 
-        cache.put(uid, aRecord);
+        cache.put(Uids.key(uid), aRecord);
         synchronized (indexLock) {
             for (String id : removed) {
                 credentialOwners.remove(id, uid);
@@ -188,7 +190,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
 
     private void reserve(String aUid, String aUserHandle, Set<String> aAdded) throws DuplicateCredentialException {
         synchronized (indexLock) {
-            String lower = aUid.toLowerCase(Locale.ROOT);
+            String lower = Uids.key(aUid);
             String sameName = uidsByLowerCase.get(lower);
             if (sameName != null && !sameName.equals(aUid)) {
                 throw new DuplicateCredentialException("uid differs only in case from an existing user");
@@ -224,7 +226,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
                 userHandleOwners.remove(aUserHandle, aUid);
             }
             if (aOld == null) {
-                uidsByLowerCase.remove(aUid.toLowerCase(Locale.ROOT), aUid);
+                uidsByLowerCase.remove(Uids.key(aUid), aUid);
             }
         }
     }
@@ -238,15 +240,15 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
         Path file = fileFor(aUid);
         try {
             UserRecord onDisk = readIfExists(file, aUid);
-            if (onDisk == null && cache.containsKey(aUid)) {
+            if (onDisk == null && cache.containsKey(Uids.key(aUid))) {
                 throw new NoSuchFileException(file.toString());
             }
             synchronized (indexLock) {
                 credentialOwners.values().removeIf(aUid::equals);
                 userHandleOwners.values().removeIf(aUid::equals);
                 if (onDisk == null) {
-                    cache.remove(aUid);
-                    uidsByLowerCase.remove(aUid.toLowerCase(Locale.ROOT), aUid);
+                    cache.remove(Uids.key(aUid));
+                    uidsByLowerCase.remove(Uids.key(aUid), aUid);
                     return;
                 }
                 for (StoredCredential credential : onDisk.credentials()) {
@@ -256,7 +258,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
                     }
                 }
                 userHandleOwners.put(onDisk.userHandle(), aUid);
-                cache.put(aUid, onDisk);
+                cache.put(Uids.key(aUid), onDisk);
             }
         } catch (Exception e) {
             failed = true;
@@ -333,7 +335,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
         }
 
         synchronized (indexLock) {
-            String lower = uid.toLowerCase(Locale.ROOT);
+            String lower = Uids.key(uid);
             if (uidsByLowerCase.containsKey(lower)) {
                 throw new StorageException("Two credential files differ only in case: " + name);
             }
@@ -349,7 +351,7 @@ public final class FileCredentialRepository implements IWebAuthnCredentialReposi
             userHandleOwners.put(record.userHandle(), uid);
             uidsByLowerCase.put(lower, uid);
         }
-        cache.put(uid, record);
+        cache.put(Uids.key(uid), record);
     }
 
     private UserRecord readFile(Path aFile, String aUid) throws IOException {

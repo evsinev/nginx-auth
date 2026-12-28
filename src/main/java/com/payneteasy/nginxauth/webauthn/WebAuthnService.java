@@ -3,6 +3,7 @@ package com.payneteasy.nginxauth.webauthn;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.payneteasy.nginxauth.ldap.Uids;
 import com.payneteasy.nginxauth.policy.AccessChecker;
 import com.payneteasy.nginxauth.policy.EffectivePolicy;
 import com.payneteasy.nginxauth.policy.PolicyResolver;
@@ -200,8 +201,9 @@ public final class WebAuthnService {
             throw new WebAuthnException("too_many_credentials", "Too many security keys. Remove one first.");
         }
         if (record.credentials().isEmpty()) {
-            if (groupPolicy.requireWebAuthn()) {
-                throw new WebAuthnException("bootstrap_forbidden", "Your account requires a security key. Ask an administrator for an enrollment secret.");
+            // the key would open the protected location too, so it needs the same enrollment secret as a login there
+            if (groupPolicy.requireWebAuthn() || resolver.anyLocationRequiresWebAuthn()) {
+                throw new WebAuthnException("bootstrap_forbidden", "The first security key needs an enrollment secret. Ask an administrator for one.");
             }
             return store(creationTransaction(Purpose.REGISTER, aState.binding(), aOrigin, uid, session.getDisplayName(),
                     session.getGroups(), null, session.getLdapAuthTime(), aSessionToken, com.payneteasy.nginxauth.policy.PolicySet.NONE_POLICY_ID, "/",
@@ -711,7 +713,7 @@ public final class WebAuthnService {
     /** Must be called under lock(uid). */
     private long markUidRevoked(String aUid) {
         long revokedAt = loginSequence.incrementAndGet();
-        uidRevokedAt.put(aUid, revokedAt);
+        uidRevokedAt.put(Uids.key(aUid), revokedAt);
         return revokedAt;
     }
 
@@ -721,12 +723,12 @@ public final class WebAuthnService {
      * request started with.
      */
     public boolean wasResetSince(String aUid, long aLoginSequence) {
-        Long resetAt = uidResetAt.get(aUid);
+        Long resetAt = uidResetAt.get(Uids.key(aUid));
         return resetAt != null && resetAt > aLoginSequence;
     }
 
     private boolean uidAllows(String aUid, long aLoginSequence) {
-        Long revoked = uidRevokedAt.get(aUid);
+        Long revoked = uidRevokedAt.get(Uids.key(aUid));
         return revoked == null || aLoginSequence > revoked;
     }
 
@@ -780,14 +782,29 @@ public final class WebAuthnService {
     public record GrantSpec(long ttlHours, int uses, String issuedBy) {
     }
 
+    /** {@code found} is false when there was nothing to reset: most likely the uid is misspelled. */
+    public record ResetResult(boolean found, int removedKeys, int endedSessions, Optional<String> secret) {
+    }
+
     /**
      * Deletes all credentials (the user handle is kept), revokes the old grant, sessions, transactions and
-     * pre-authentications, optionally issues a new grant. Returns the new secret, shown once.
+     * pre-authentications, optionally issues a new grant, whose secret is shown once.
      */
-    public Optional<String> adminReset(String aUid, GrantSpec aGrant, String aIssuedBy) throws WebAuthnException {
+    public ResetResult adminReset(String aUid, GrantSpec aGrant, String aIssuedBy) throws WebAuthnException {
         requireUsable(aUid);
         return repository.locks().withLock(aUid, () -> {
+            // access ends first: a write that fails afterwards must not leave the sessions alive
+            resetEpochs.merge(Uids.key(aUid), 1L, Long::sum);
+            // a login still waiting for LDAP must not publish its result after the reset
+            uidResetAt.put(Uids.key(aUid), markUidRevoked(aUid));
+            int sessions = tokens.invalidateUser(aUid);
+            transactions.cancelForUser(aUid);
+            states.clearPreAuthForUser(aUid);
+            Audit.log("sessions_revoked", "uid", aUid, "reason", "admin_reset");
+
             Optional<UserRecord> existing = repository.find(aUid);
+            boolean found = sessions > 0 || existing.isPresent();
+            int keys = existing.map(record -> record.credentials().size()).orElse(0);
             String secret = null;
             if (existing.isPresent() || aGrant != null) {
                 UserRecord record = existing.isPresent() ? existing.get() : ensureRecord(aUid);
@@ -805,14 +822,8 @@ public final class WebAuthnService {
                             "uses", Integer.toString(grant.usesLeft()), "ttlHours", Long.toString(aGrant.ttlHours()));
                 }
             }
-            resetEpochs.merge(aUid, 1L, Long::sum);
-            // a login still waiting for LDAP must not publish its result after the reset
-            uidResetAt.put(aUid, markUidRevoked(aUid));
-            tokens.invalidateUser(aUid);
-            transactions.cancelForUser(aUid);
-            states.clearPreAuthForUser(aUid);
-            Audit.log("reset", "uid", aUid, "grant", Boolean.toString(aGrant != null), "issuedBy", aIssuedBy);
-            return Optional.ofNullable(secret);
+            Audit.log("reset", "uid", aUid, "found", Boolean.toString(found), "grant", Boolean.toString(aGrant != null), "issuedBy", aIssuedBy);
+            return new ResetResult(found, keys, sessions, Optional.ofNullable(secret));
         });
     }
 
@@ -925,7 +936,7 @@ public final class WebAuthnService {
     private Session sourceSession(Transaction aTx, UserRecord aRecord) throws WebAuthnException {
         Session session = tokens.peekSession(aTx.sourceSessionId())
                 .orElseThrow(() -> new WebAuthnException("session_gone", "Your session has ended. Please log in again."));
-        if (!session.getCanonicalUid().equals(aTx.uid()) || !isCurrent(session)) {
+        if (!Uids.same(session.getCanonicalUid(), aTx.uid()) || !isCurrent(session)) {
             throw new WebAuthnException("session_gone", "Your session has ended. Please log in again.");
         }
         if (session.getMethod() == AuthenticationMethod.LDAP_WEBAUTHN && aRecord.find(session.getCredentialId()).isEmpty()) {
@@ -956,7 +967,7 @@ public final class WebAuthnService {
     }
 
     private long epoch(String aUid) {
-        return resetEpochs.getOrDefault(aUid, 0L);
+        return resetEpochs.getOrDefault(Uids.key(aUid), 0L);
     }
 
     private PreAuth livePreAuth(BrowserState aState, long aNow) throws WebAuthnException {

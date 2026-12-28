@@ -1,5 +1,6 @@
 package com.payneteasy.nginxauth.webauthn;
 
+import com.payneteasy.nginxauth.ldap.Uids;
 import com.payneteasy.nginxauth.ldap.LoginNames;
 
 import java.lang.ref.ReferenceQueue;
@@ -219,7 +220,7 @@ public final class BrowserStateStore {
     }
 
     public void clearPreAuthForUser(String aUid) {
-        clearPreAuthIf(pre -> pre.uid().equals(aUid));
+        clearPreAuthIf(pre -> Uids.same(pre.uid(), aUid));
     }
 
     synchronized int size() {

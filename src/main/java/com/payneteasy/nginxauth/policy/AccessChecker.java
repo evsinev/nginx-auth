@@ -1,5 +1,6 @@
 package com.payneteasy.nginxauth.policy;
 
+import com.payneteasy.nginxauth.ldap.Uids;
 import com.payneteasy.nginxauth.service.AuthenticationMethod;
 import com.payneteasy.nginxauth.service.Session;
 import com.payneteasy.nginxauth.webauthn.storage.IWebAuthnCredentialRepository;
@@ -63,7 +64,7 @@ public final class AccessChecker {
             return Optional.empty();
         }
         Optional<String> owner = repository.ownerOfCredential(credentialId);
-        if (owner.isEmpty() || !owner.get().equals(aSession.getCanonicalUid())) {
+        if (owner.isEmpty() || !Uids.same(owner.get(), aSession.getCanonicalUid())) {
             return Optional.empty();
         }
         return repository.find(owner.get()).flatMap(record -> record.find(credentialId));

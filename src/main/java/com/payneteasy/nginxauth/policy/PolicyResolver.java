@@ -22,6 +22,14 @@ public final class PolicyResolver {
         return policies.locationPoliciesEnabled();
     }
 
+    public boolean anyLocationRequiresWebAuthn() {
+        return policies.anyLocationRequiresWebAuthn();
+    }
+
+    public boolean hasGroupPolicies() {
+        return !policies.groups().isEmpty();
+    }
+
     /**
      * A policyId from nginx is known when it is "none" or a configured location. Without location policies
      * every value is accepted and ignored.

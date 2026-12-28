@@ -10,6 +10,7 @@ public interface IWebAuthnCredentialRepository {
 
     UserLocks locks();
 
+    /** Case does not matter; the record has its own spelling of the uid. */
     Optional<UserRecord> find(String aUid);
 
     Optional<String> ownerOfCredential(String aCredentialId);

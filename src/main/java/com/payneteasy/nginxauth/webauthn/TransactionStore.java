@@ -1,5 +1,10 @@
 package com.payneteasy.nginxauth.webauthn;
 
+import com.payneteasy.nginxauth.ldap.Uids;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
@@ -8,6 +13,9 @@ import java.util.function.LongSupplier;
  * Pending ceremonies. At most one pending transaction per browser binding: a new start replaces the old one.
  */
 public final class TransactionStore {
+
+    /** More pending ceremonies than one user has browsers; the oldest gives way, so one session cannot fill the store. */
+    static final int MAX_PER_USER = 10;
 
     private final int cap;
     private final LongSupplier clock;
@@ -21,6 +29,7 @@ public final class TransactionStore {
 
     public synchronized boolean put(Transaction aTransaction) {
         long now = clock.getAsLong();
+        makeRoomForUser(aTransaction, now);
         if (transactions.size() >= cap) {
             transactions.values().removeIf(tx -> tx.expiresAt() <= now);
             byBinding.values().removeIf(id -> !transactions.containsKey(id));
@@ -34,6 +43,21 @@ public final class TransactionStore {
         }
         transactions.put(aTransaction.transactionId(), aTransaction);
         return true;
+    }
+
+    private void makeRoomForUser(Transaction aNext, long aNow) {
+        List<Transaction> own = new ArrayList<>();
+        for (Transaction tx : transactions.values()) {
+            if (Uids.same(tx.uid(), aNext.uid()) && !tx.binding().equals(aNext.binding()) && tx.expiresAt() > aNow) {
+                own.add(tx);
+            }
+        }
+        own.sort(Comparator.comparingLong(Transaction::createdAt));
+        for (int i = 0; i <= own.size() - MAX_PER_USER; i++) {
+            Transaction oldest = own.get(i);
+            transactions.remove(oldest.transactionId());
+            byBinding.remove(oldest.binding(), oldest.transactionId());
+        }
     }
 
     /**
@@ -56,7 +80,7 @@ public final class TransactionStore {
     }
 
     public synchronized void cancelForUser(String aUid) {
-        transactions.values().removeIf(tx -> tx.uid().equals(aUid));
+        transactions.values().removeIf(tx -> Uids.same(tx.uid(), aUid));
         byBinding.values().removeIf(id -> !transactions.containsKey(id));
     }
 

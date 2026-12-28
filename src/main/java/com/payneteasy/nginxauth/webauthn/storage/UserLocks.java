@@ -1,5 +1,7 @@
 package com.payneteasy.nginxauth.webauthn.storage;
 
+import com.payneteasy.nginxauth.ldap.Uids;
+
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -16,7 +18,7 @@ public final class UserLocks {
     private final ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
 
     public <T, E extends Exception> T withLock(String aUid, Action<T, E> aAction) throws E {
-        ReentrantLock lock = locks.computeIfAbsent(aUid, uid -> new ReentrantLock());
+        ReentrantLock lock = locks.computeIfAbsent(Uids.key(aUid), uid -> new ReentrantLock());
         lock.lock();
         try {
             return aAction.run();
@@ -26,7 +28,7 @@ public final class UserLocks {
     }
 
     public boolean isHeldByCurrentThread(String aUid) {
-        ReentrantLock lock = locks.get(aUid);
+        ReentrantLock lock = locks.get(Uids.key(aUid));
         return lock != null && lock.isHeldByCurrentThread();
     }
 }

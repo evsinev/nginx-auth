@@ -123,4 +123,43 @@ public class PolicyResolverTest {
         Session denied = Session.withoutWebAuthn("carol", "carol", List.of("cn=yubi,ou=g", "cn=other,ou=g"), AuthenticationMethod.LDAP_TOTP, now.get());
         assertEquals(AccessChecker.Decision.DENY, checker.check(denied, "none"));
     }
+
+    @Test
+    public void groupKeyThatCannotMatchIsRefused() {
+        for (String key : new String[]{"cn=admins", "cn=admins,ou", "=admins", "cn=admins,,dc=x", "cn=admins,ou=g,", ",cn=admins,ou=g", "cn=,ou=g", "cn=ops+uid=,ou=g", "cn=+uid=x,ou=g"}) {
+            refused("{\"version\":1,\"groups\":{\"" + key + "\":{\"requireWebAuthn\":true}}}", key);
+        }
+        PolicySet.parse("{\"version\":1,\"groups\":{\"admins\":{},\"cn=ops,ou=g\":{},\"cn=ops+uid=7,ou=g\":{},\"ou=x,dc=y\":{}}}");
+    }
+
+    @Test
+    public void repeatedKeysAreRefused() {
+        refused("{\"version\":1,\"groups\":{\"ops\":{\"requireWebAuthn\":true},\"ops\":{}}}", "ops");
+        refused("{\"version\":1,\"groups\":{\"ops\":{\"requireWebAuthn\":true},\" ops\":{}}}", "ops");
+        refused("{\"version\":1,\"locations\":{\"a\":{\"requireWebAuthn\":true,\"requireWebAuthn\":false}}}", "requireWebAuthn");
+        refused("{\"version\":1,\"groups\":{\"ops\":{\"requireWebAuthn\":true}},\"groups\":{}}", "groups");
+        refused("{\"version\":1} {}", "JSON");
+        refused("", "JSON");
+    }
+
+    @Test
+    public void emptyLocationsSectionStillChecksPolicyIds() {
+        PolicyResolver empty = new PolicyResolver(PolicySet.parse("{\"version\":1,\"locations\":{}}"));
+        assertTrue(empty.isKnownPolicyId("none"));
+        assertFalse(empty.isKnownPolicyId("admin"));
+        assertFalse(empty.isKnownPolicyId(null));
+        PolicyResolver absent = new PolicyResolver(PolicySet.parse("{\"version\":1}"));
+        assertTrue(absent.isKnownPolicyId("admin"));
+        assertTrue(new PolicyResolver(PolicySet.EMPTY).isKnownPolicyId(null));
+    }
+
+    private static void refused(String aJson, String aMentions) {
+        try {
+            PolicySet.parse(aJson);
+        } catch (IllegalArgumentException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains(aMentions));
+            return;
+        }
+        fail("accepted: " + aJson);
+    }
 }
