@@ -29,7 +29,7 @@ public final class TransactionStore {
 
     public synchronized boolean put(Transaction aTransaction) {
         long now = clock.getAsLong();
-        makeRoomForUser(aTransaction);
+        makeRoomForUser(aTransaction, now);
         if (transactions.size() >= cap) {
             transactions.values().removeIf(tx -> tx.expiresAt() <= now);
             byBinding.values().removeIf(id -> !transactions.containsKey(id));
@@ -45,10 +45,10 @@ public final class TransactionStore {
         return true;
     }
 
-    private void makeRoomForUser(Transaction aNext) {
+    private void makeRoomForUser(Transaction aNext, long aNow) {
         List<Transaction> own = new ArrayList<>();
         for (Transaction tx : transactions.values()) {
-            if (Uids.same(tx.uid(), aNext.uid()) && !tx.binding().equals(aNext.binding())) {
+            if (Uids.same(tx.uid(), aNext.uid()) && !tx.binding().equals(aNext.binding()) && tx.expiresAt() > aNow) {
                 own.add(tx);
             }
         }

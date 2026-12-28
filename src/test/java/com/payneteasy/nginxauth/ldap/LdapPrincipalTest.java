@@ -32,6 +32,9 @@ public class LdapPrincipalTest {
         attributes = attributes("uid", "alice");
         attributes.put(attribute("MemberOf;Range=0-1499", "cn=ops,ou=g"));
         refused(attributes);
+        BasicAttributes tail = attributes("uid", "alice");
+        tail.put(attribute("memberOf;range=1500-*", "cn=ops,ou=g"));
+        refused(tail);
         // Active Directory adds an empty attribute with the plain name
         attributes.put(new BasicAttribute("memberOf"));
         refused(attributes);

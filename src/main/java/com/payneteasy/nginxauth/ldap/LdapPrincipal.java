@@ -63,7 +63,7 @@ public final class LdapPrincipal {
         while (ids.hasMore()) {
             String id = ids.next();
             if (id.toLowerCase(Locale.ROOT).startsWith(aName.toLowerCase(Locale.ROOT) + ";range=")) {
-                if (!id.endsWith("-*")) {
+                if (!id.endsWith("=0-*")) {
                     // a rule may depend on a group that is not in this part
                     throw new InvalidAttributeValueException("Attribute " + aName + " is returned in parts");
                 }

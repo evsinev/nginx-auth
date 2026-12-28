@@ -193,9 +193,13 @@ public class TokenManagerImpl implements ITokenManager {
     private int removeIf(Predicate<Session> aPredicate) {
         theLock.writeLock().lock();
         try {
-            int before = theMap.size();
+            // an expired session may still wait for the cleanup: it is removed, but nothing has been ended
+            int live = 0;
+            for (Token token : theMap.values()) {
+                live += !isExpired(token) && aPredicate.test(token.session) ? 1 : 0;
+            }
             theMap.values().removeIf(token -> aPredicate.test(token.session));
-            return before - theMap.size();
+            return live;
         } finally {
             theLock.writeLock().unlock();
         }

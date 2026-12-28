@@ -8,6 +8,7 @@ import com.google.gson.JsonPrimitive;
 import com.payneteasy.nginxauth.ldap.GroupNames;
 
 import javax.naming.ldap.LdapName;
+import javax.naming.ldap.Rdn;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -110,9 +111,14 @@ public final class PolicySet {
             return;
         }
         LdapName dn = GroupNames.parseDn(aKey);
-        if (dn == null || dn.size() < 2) {
+        if (dn == null || dn.size() < 2 || dn.getRdns().stream().anyMatch(PolicySet::isEmpty)) {
             throw new IllegalArgumentException("groups." + aKey + ": use the full DN of the group or its name without 'cn='");
         }
+    }
+
+    /** {@link LdapName} accepts a stray comma as an empty part. */
+    private static boolean isEmpty(Rdn aRdn) {
+        return aRdn.size() == 0 || String.valueOf(aRdn.getValue()).isEmpty();
     }
 
     private static PolicyRule parseRule(JsonObject aRule, String aPath) {

@@ -24,7 +24,7 @@ public interface ITokenManager {
 
     void invalidateToken(String aTokenValue);
 
-    /** Case of the uid does not matter. Returns the number of sessions ended. */
+    /** Case of the uid does not matter. Returns the number of live sessions ended. */
     int invalidateUser(String aCanonicalUid);
 
     void invalidateByCredential(String aCanonicalUid, String aCredentialId);

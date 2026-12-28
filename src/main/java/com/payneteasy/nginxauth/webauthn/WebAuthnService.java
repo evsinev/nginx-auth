@@ -347,7 +347,7 @@ public final class WebAuthnService {
         } catch (AssertionFailedException | IllegalArgumentException e) {
             throw new WebAuthnException("assertion_invalid");
         }
-        if (!result.isSuccess() || !result.isUserVerified() || !Uids.same(aTx.uid(), result.getUsername())) {
+        if (!result.isSuccess() || !result.isUserVerified() || !aTx.uid().equals(result.getUsername())) {
             throw new WebAuthnException("assertion_invalid");
         }
         String credentialId = result.getCredentialId().getBase64Url();

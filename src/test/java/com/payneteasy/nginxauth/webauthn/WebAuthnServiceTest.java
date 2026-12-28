@@ -1028,6 +1028,37 @@ public class WebAuthnServiceTest {
     }
 
     @Test
+    public void resetInAnotherSpellingStopsCeremonies() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("alice", key);
+        BrowserState waiting = f.ldapLogin("alice", List.of(), "none");
+        f.service.startLogin(waiting, ORIGIN);
+        assertEquals(1, f.transactions.size());
+        f.service.adminReset("ALICE", null, "it");
+        assertEquals(0, f.transactions.size());
+
+        SoftAuthenticator bobKey = new SoftAuthenticator();
+        f.bootstrap("Bob", bobKey);
+        BrowserState finishing = f.ldapLogin("Bob", List.of(), "none");
+        Ceremony ceremony = f.service.startLogin(finishing, ORIGIN);
+        f.service.beforeCommitHook = () -> {
+            f.service.beforeCommitHook = () -> { };
+            try {
+                f.service.adminReset("bob", null, "it");
+            } catch (WebAuthnException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        try {
+            f.service.finish(finishing, ORIGIN, null, "login", ceremony.transactionId(), bobKey.get(ceremony.publicKeyJson(), ORIGIN), null);
+            fail("expected a refusal");
+        } catch (WebAuthnException e) {
+            assertEquals("reset", e.reason());
+        }
+    }
+
+    @Test
     public void grantForAnotherSpellingWorks() throws Exception {
         f = new WebAuthnFixture(PolicySet.parse("{\"version\":1,\"groups\":{\"admins\":{\"requireWebAuthn\":true}}}"), WebAuthnConfig.CounterPolicy.REJECT);
         String secret = f.service.adminIssueGrant("jsmith", new WebAuthnService.GrantSpec(24, 1, "it"));
@@ -1049,6 +1080,9 @@ public class WebAuthnServiceTest {
         WebAuthnService.ResetResult sessionsOnly = f.service.adminReset("Carol", null, "it");
         assertTrue("no keys, but a session", sessionsOnly.found());
         assertEquals(1, sessionsOnly.endedSessions());
+        f.totpSession("dave", List.of());
+        f.now.addAndGet(16 * 60 * 1000L);
+        assertFalse("an expired session is not a trace of the user", f.service.adminReset("dave", null, "it").found());
     }
 
     @Test
@@ -1112,6 +1146,30 @@ public class WebAuthnServiceTest {
         }
         f.bootstrap("alice", new SoftAuthenticator());
         assertTrue(f.service.finish(last, ORIGIN, token, "step_up", live.transactionId(), key.get(live.publicKeyJson(), ORIGIN), null) instanceof SessionIssued);
+    }
+
+    @Test
+    public void expiredCeremoniesDoNotPushOutLiveOnes() throws Exception {
+        f = new WebAuthnFixture();
+        SoftAuthenticator key = new SoftAuthenticator();
+        f.bootstrap("alice", key);
+        List<BrowserState> old = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            old.add(f.ldapLogin("alice", List.of(), "none"));
+        }
+        // a pre-authentication near its end gives a short-lived transaction
+        f.now.addAndGet(f.config.getPreauthTtlMillis() - 10_000L);
+        BrowserState first = f.ldapLogin("alice", List.of(), "none");
+        Ceremony live = f.service.startLogin(first, ORIGIN);
+        f.now.incrementAndGet();
+        for (BrowserState state : old) {
+            f.service.startLogin(state, ORIGIN);
+        }
+        f.now.addAndGet(10_000L);
+        for (int i = 0; i < TransactionStore.MAX_PER_USER - 1; i++) {
+            f.service.startLogin(f.ldapLogin("alice", List.of(), "none"), ORIGIN);
+        }
+        assertTrue(f.service.finish(first, ORIGIN, null, "login", live.transactionId(), key.get(live.publicKeyJson(), ORIGIN), null) instanceof SessionIssued);
     }
 
     @Test

@@ -126,7 +126,7 @@ public class PolicyResolverTest {
 
     @Test
     public void groupKeyThatCannotMatchIsRefused() {
-        for (String key : new String[]{"cn=admins", "cn=admins,ou", "=admins", "cn=admins,,dc=x"}) {
+        for (String key : new String[]{"cn=admins", "cn=admins,ou", "=admins", "cn=admins,,dc=x", "cn=admins,ou=g,", ",cn=admins,ou=g", "cn=,ou=g"}) {
             refused("{\"version\":1,\"groups\":{\"" + key + "\":{\"requireWebAuthn\":true}}}", key);
         }
         PolicySet.parse("{\"version\":1,\"groups\":{\"admins\":{},\"cn=ops,ou=g\":{},\"ou=x,dc=y\":{}}}");
