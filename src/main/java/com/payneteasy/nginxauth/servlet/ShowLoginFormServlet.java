@@ -47,13 +47,8 @@ public class ShowLoginFormServlet extends HttpServlet {
         VelocityBuilder velocity = new VelocityBuilder();
         velocity.add("FORM_ACTION", "/auth/login");
         velocity.add("BACK_URL_NAME",  BACK_URL_NAME);
-        Optional<String> backOpt = BackUrl.normalize(backRaw);
-        if (backOpt.isPresent() && !LoginFormServlet.tooLong(backRaw, LoginFormServlet.MAX_BACK)) {
-            velocity.add("BACK_URL_VALUE", backOpt.get());
-        } else {
-            velocity.add("BACK_URL_VALUE", "");
-            velocity.add("REASON", "Bad back url");
-        }
+        // nginx passes any request URI here: one that cannot be a back URL must not make the login impossible
+        velocity.add("BACK_URL_VALUE", BackUrl.fromRequestUri(backRaw, LoginFormServlet.MAX_BACK));
         velocity.add("OTP_ENABLED" , theOtpEnabled             );
 
         CookiesManager cookiesManager = new CookiesManager(aRequest, aResponse);
@@ -89,12 +84,12 @@ public class ShowLoginFormServlet extends HttpServlet {
         if (context != null) {
             back = context.back();
         } else if (WebAuthnWeb.hasParameter(aRequest, BACK_URL_NAME)) {
-            back = WebAuthnLoginFlow.backFromParameter(aRequest);
+            back = BackUrl.fromRequestUri(aRequest.getParameter(WebAuthnWeb.BACK_URL_NAME), LoginFormServlet.MAX_BACK);
         } else {
             back = "/";
         }
         String contextId = context != null ? context.contextId() : null;
-        String reason = back == null ? "Bad back url" : null;
+        String reason = null;
 
         Optional<Session> session = theApp.tokens().peekSession(theWeb.sessionToken(aRequest));
         if (session.isPresent() && context != null) {
@@ -116,7 +111,7 @@ public class ShowLoginFormServlet extends HttpServlet {
         if (!cookies.hasCookie(getTokenCookieName()) && cookies.hasCookie(getTokenCookieAssignedName())) {
             reason = "Please check secure cookie. Do not use http when secure cookies is enabled.";
         }
-        theWeb.loginForm(aResponse, state, back == null ? "" : back, contextId, null, reason);
+        theWeb.loginForm(aResponse, state, back, contextId, null, reason);
     }
 
     private static boolean canStepUp(WebAuthnContext aWebauthn, Session aSession, String aPolicyId) {

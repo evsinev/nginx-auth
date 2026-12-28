@@ -30,6 +30,8 @@ public class SettingsManager {
         , CONNECTOR_PORT             ( "9091"                       )
         , LDAP_URL                   ( "ldaps://localhost:636"      )
         , LDAP_USERS_DN              ( "ou=users,dc=example,dc=com" )
+        , LDAP_CONNECT_TIMEOUT_SECONDS ( "5"                        )
+        , LDAP_READ_TIMEOUT_SECONDS  ( "10"                         )
         , OTP_ENABLED                ( "true"                       )
         , OTP_SECRETS_FILE           ( "otp.properties"             )
         , SECURE_COOKIE              ( "true"                       )
@@ -173,6 +175,14 @@ public class SettingsManager {
 
     public static String getLdapUsersDn() {
         return get(LDAP_USERS_DN);
+    }
+
+    public static int getLdapConnectTimeoutSeconds() {
+        return Integer.parseInt(get(LDAP_CONNECT_TIMEOUT_SECONDS));
+    }
+
+    public static int getLdapReadTimeoutSeconds() {
+        return Integer.parseInt(get(LDAP_READ_TIMEOUT_SECONDS));
     }
 
     public static boolean isOtpEnabled() {

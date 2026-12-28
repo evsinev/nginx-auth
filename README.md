@@ -156,7 +156,7 @@ Coordination rule:
 - `LOGIN_MAX_FAILURES < pwdMaxFailure`
 - `LOGIN_LOCKOUT_SECONDS >= pwdFailureCountInterval`
 
-When both hold, nginx-auth cannot drive the LDAP counter to lockout. Failures are counted per username across all IPs; a successful bind clears that username counter (same as LDAP `pwdFailureTime`). With `WEBAUTHN_ENABLED=true` TOTP codes have a counter of their own with the same `LOGIN_MAX_FAILURES` and `LOGIN_LOCKOUT_SECONDS`: a successful bind does not clear it, only a right code does, so knowing the password does not make guessing the code unlimited. `LOGIN_IP_MAX_FAILURES` is stuffing protection and is not part of this math.
+When both hold, nginx-auth cannot drive the LDAP counter to lockout. Failures are counted per username across all IPs, and spellings LDAP treats as one login (case, extra spaces) share the counter; attempts still in progress count too, so parallel guesses cannot outrun it. A directory that does not answer is not a wrong password and is not counted. A successful bind clears that username counter (same as LDAP `pwdFailureTime`). With `WEBAUTHN_ENABLED=true` TOTP codes have a counter of their own with the same `LOGIN_MAX_FAILURES` and `LOGIN_LOCKOUT_SECONDS`: a successful bind does not clear it, only a right code does, so knowing the password does not make guessing the code unlimited. `LOGIN_IP_MAX_FAILURES` is stuffing protection and is not part of this math. It counts failures within a fixed `LOGIN_FAILURE_WINDOW_SECONDS` and starts anew after a lockout, so an office behind one address is not locked by occasional typos.
 
 A throttled request is rejected immediately. A wrong password still waits for the LDAP round-trip, so response time can show that the limiter fired. The form body and HTTP status stay `Authentication failed`.
 
@@ -366,11 +366,13 @@ logged.
 | SECURE_COOKIE              | true                       | Enable secure cookies            |
 | API_CHECK_ENABLED          | false                      | Enable /nginx-auth/api/check     |
 | API_CHECK_TOKENS           |                            | Access tokens delimited by comma |
+| LDAP_CONNECT_TIMEOUT_SECONDS | 5                        | How long to wait for a connection to LDAP, at least 1 |
+| LDAP_READ_TIMEOUT_SECONDS  | 10                         | How long to wait for an answer from LDAP, at least 1 |
 | LOGIN_MAX_FAILURES         | 2                          | Failed attempts on the username bucket before throttle |
 | LOGIN_IP_MAX_FAILURES      | 20                         | Failed attempts from one IP before throttle (no delay) |
 | LOGIN_DELAYS_SECONDS       | 0,2                        | Delay in seconds before the n-th credential attempt |
 | LOGIN_LOCKOUT_SECONDS      | 300                        | Once throttled, at most one bind per this interval |
-| LOGIN_FAILURE_WINDOW_SECONDS | 900                      | Idle TTL for a limiter bucket, at least `LOGIN_LOCKOUT_SECONDS` |
+| LOGIN_FAILURE_WINDOW_SECONDS | 900                      | Idle TTL of a username counter (at least `LOGIN_LOCKOUT_SECONDS`), window of an IP counter |
 | LOGIN_MAX_CONCURRENT_DELAYS | 32                        | Cap on requests sleeping in a delay |
 | CLIENT_IP_HEADER           | X-Real-IP                  | Client IP for limiter; skipped if absent. nginx must overwrite it |
 | LDAP_UID_ATTRIBUTE         | uid                        | Canonical user id read after bind |

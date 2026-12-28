@@ -29,6 +29,35 @@ public class OneTimePasswordServiceImplTest {
     }
 
     @Test
+    public void simultaneousRequestsUseACodeOnce() throws Exception {
+        Map<String, String> secrets = new HashMap<String, String>();
+        secrets.put("alice", SECRET);
+        AtomicLong now = new AtomicLong(1_700_000_000_000L);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        try {
+            for (int round = 0; round < 300; round++) {
+                OneTimePasswordServiceImpl service = newService(secrets, now);
+                int code = service.codeAt(SECRET, now.get());
+                java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(8);
+                java.util.List<java.util.concurrent.Future<Boolean>> results = new java.util.ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    results.add(pool.submit(() -> {
+                        start.await();
+                        return service.checkCode("alice", code);
+                    }));
+                }
+                int accepted = 0;
+                for (java.util.concurrent.Future<Boolean> result : results) {
+                    accepted += result.get() ? 1 : 0;
+                }
+                assertEquals("round " + round, 1, accepted);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     public void unknownUserIsRejected() {
         OneTimePasswordServiceImpl service = newService(Collections.<String, String>emptyMap(), new AtomicLong(1_700_000_000_000L));
         assertFalse(service.checkCode("nobody", 123456L));

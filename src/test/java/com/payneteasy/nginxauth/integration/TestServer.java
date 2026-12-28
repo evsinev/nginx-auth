@@ -4,6 +4,8 @@ import com.payneteasy.nginxauth.AppContext;
 import com.payneteasy.nginxauth.WebServer;
 import com.payneteasy.nginxauth.ldap.LdapPrincipal;
 import com.payneteasy.nginxauth.policy.PolicySet;
+import com.payneteasy.nginxauth.service.DirectoryUnavailableException;
+import com.payneteasy.nginxauth.service.PasswordChangeOutcomeUnknownException;
 import com.payneteasy.nginxauth.service.IAuthService;
 import com.payneteasy.nginxauth.service.IOneTimePasswordService;
 import com.payneteasy.nginxauth.service.UserMustChangePasswordException;
@@ -38,8 +40,16 @@ final class TestServer implements AutoCloseable {
     final Map<String, Boolean>      mustChange   = new ConcurrentHashMap<>();
     final Map<String, Boolean>      totpUsers    = new ConcurrentHashMap<>();
     volatile boolean                failPrincipalAfterChange;
+    /** the directory does not answer */
+    volatile boolean                ldapDown;
+    /** the connection for the password change is not made, so nothing is changed */
+    volatile boolean                changeDown;
+    /** the password is changed but the answer is lost */
+    volatile boolean                loseChangeAnswer;
     /** runs inside every bind, before its answer: what happens while a login waits for LDAP */
     volatile java.util.function.Consumer<String> onBind = password -> { };
+    /** runs after a successful bind, before the answer reaches the servlet */
+    volatile Runnable               afterBind = () -> { };
     /** login name → canonical uid when they differ */
     final Map<String, String>       uids         = new ConcurrentHashMap<>();
 
@@ -115,9 +125,13 @@ final class TestServer implements AutoCloseable {
 
         private void check(String aUsername, String aPassword) throws AuthenticationException {
             onBind.accept(aPassword);
+            if (ldapDown) {
+                throw new DirectoryUnavailableException("down");
+            }
             if (aPassword == null || !aPassword.equals(passwords.get(entry(aUsername)))) {
                 throw new AuthenticationException("Authentication failed");
             }
+            afterBind.run();
         }
 
         @Override
@@ -150,9 +164,15 @@ final class TestServer implements AutoCloseable {
         @Override
         public void changePassword(String aUsername, String aCurrentPassword, String aNewPassword) throws AuthenticationException {
             check(aUsername, aCurrentPassword);
+            if (changeDown) {
+                throw new DirectoryUnavailableException("down");
+            }
             String entry = entry(aUsername);
             passwords.put(entry, aNewPassword);
             mustChange.remove(entry);
+            if (loseChangeAnswer) {
+                throw new PasswordChangeOutcomeUnknownException("lost");
+            }
             if (failPrincipalAfterChange) {
                 passwords.put(entry, aNewPassword + "-unreadable");
             }

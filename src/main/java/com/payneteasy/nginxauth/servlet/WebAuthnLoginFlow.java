@@ -2,11 +2,12 @@ package com.payneteasy.nginxauth.servlet;
 
 import com.payneteasy.nginxauth.AppContext;
 import com.payneteasy.nginxauth.ldap.LdapPrincipal;
-import com.payneteasy.nginxauth.ldap.LoginNames;
 import com.payneteasy.nginxauth.policy.AccessChecker;
 import com.payneteasy.nginxauth.policy.EffectivePolicy;
 import com.payneteasy.nginxauth.policy.PolicySet;
 import com.payneteasy.nginxauth.service.AuthenticationMethod;
+import com.payneteasy.nginxauth.service.DirectoryUnavailableException;
+import com.payneteasy.nginxauth.service.PasswordChangeOutcomeUnknownException;
 import com.payneteasy.nginxauth.service.Session;
 import com.payneteasy.nginxauth.service.UserMustChangePasswordException;
 import com.payneteasy.nginxauth.service.impl.RateLimiter;
@@ -122,140 +123,152 @@ final class WebAuthnLoginFlow {
         // read before any bind: a password change after this point makes this request unable to publish
         long loginGeneration = webauthn.service().loginGeneration(username);
 
-        // spellings LDAP treats as one login share the failure counter; the TOTP secret is looked up by the
-        // exact name only (a different spelling simply fails the code check, it never selects another secret)
-        RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, LoginNames.normalize(username));
-        attempt.awaitDelay();
-        if (attempt.denied()) {
-            LOG.warn("Login throttled [user:{}]", username);
-            form(aResponse, aChangePassword, state, back, contextId, username, "Authentication failed");
-            return;
-        }
+        // the limiter shares a counter between the spellings LDAP treats as one login; the TOTP secret is looked up
+        // by the exact name only (a different spelling simply fails the code check, it never selects another secret)
+        try (RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username)) {
+            attempt.awaitDelay();
+            if (attempt.denied()) {
+                LOG.warn("Login throttled [user:{}]", username);
+                form(aResponse, aChangePassword, state, back, contextId, username, "Authentication failed");
+                return;
+            }
 
-        LdapPrincipal principal;
-        boolean totpVerified = false;
-        try {
-            if (aChangePassword) {
-                String newPassword = aRequest.getParameter("j_password_new_1");
-                String repeated    = aRequest.getParameter("j_password_new_2");
-                String problem = newPasswordProblem(newPassword, repeated);
-                if (problem != null) {
-                    web.changePasswordForm(aResponse, state, back, contextId, username, problem);
-                    return;
-                }
-                String knownUid = null;
-                try {
-                    knownUid = app.authService().authenticatePrincipal(username, password).getCanonicalUid();
-                } catch (UserMustChangePasswordException e) {
-                    // expired password: the directory lets us read the principal only after the change
-                    app.authService().authenticate(username, password, false);
-                }
-                if (codeProvided) {
-                    if (!checkCode(username, otp)) {
-                        codeFailed(aResponse, true, attempt, state, back, contextId, username);
+            LdapPrincipal principal;
+            boolean totpVerified = false;
+            try {
+                if (aChangePassword) {
+                    String newPassword = aRequest.getParameter("j_password_new_1");
+                    String repeated    = aRequest.getParameter("j_password_new_2");
+                    String problem = newPasswordProblem(newPassword, repeated);
+                    if (problem != null) {
+                        web.changePasswordForm(aResponse, state, back, contextId, username, problem);
                         return;
                     }
-                    totpVerified = true;
-                } else if (app.otpEnabled() && !hasSecurityKeys(knownUid)) {
-                    // as before WebAuthn: with OTP on, a password change needs the code, unless the directory
-                    // identity (read with the old password, not the typed name) already uses security keys
-                    web.changePasswordForm(aResponse, state, back, contextId, username, "Verification code is empty");
-                    return;
-                }
-                try {
-                    app.authService().changePassword(username, password, newPassword);
-                } catch (AuthenticationException e) {
-                    web.changePasswordForm(aResponse, state, back, contextId, username, "Could not change password");
-                    return;
-                }
-                LOG.warn("User {} changed password", username);
-                // a token stolen before the change must not outlive it, even if the next step fails; the login
-                // name selects the bind DN, so it identifies the entry even when the uid is not readable yet
-                loginGeneration = webauthn.service().revokeAfterPasswordChange(knownUid, username);
-                loginSequence = webauthn.service().nextLoginSequence();
-                try {
-                    principal = app.authService().authenticatePrincipal(username, newPassword);
-                } catch (AuthenticationException | UserMustChangePasswordException e) {
-                    web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
-                    return;
-                }
-                if (!principal.getCanonicalUid().equals(knownUid)) {
-                    // the uid was not readable before the change: end what other spellings of the login published
-                    webauthn.service().revokeUserAfterPasswordChange(principal.getCanonicalUid());
+                    String knownUid = null;
+                    try {
+                        knownUid = app.authService().authenticatePrincipal(username, password).getCanonicalUid();
+                    } catch (UserMustChangePasswordException e) {
+                        // expired password: the directory lets us read the principal only after the change
+                        app.authService().authenticate(username, password, false);
+                    }
+                    if (codeProvided) {
+                        if (!checkCode(username, otp)) {
+                            codeFailed(aResponse, true, attempt, state, back, contextId, username);
+                            return;
+                        }
+                        totpVerified = true;
+                    } else if (app.otpEnabled() && !hasSecurityKeys(knownUid)) {
+                        // as before WebAuthn: with OTP on, a password change needs the code, unless the directory
+                        // identity (read with the old password, not the typed name) already uses security keys
+                        web.changePasswordForm(aResponse, state, back, contextId, username, "Verification code is empty");
+                        return;
+                    }
+                    try {
+                        app.authService().changePassword(username, password, newPassword);
+                    } catch (PasswordChangeOutcomeUnknownException e) {
+                        webauthn.service().revokeAfterPasswordChange(knownUid, username);
+                        web.changePasswordForm(aResponse, state, back, contextId, username, PasswordChangeOutcomeUnknownException.USER_MESSAGE);
+                        return;
+                    } catch (DirectoryUnavailableException e) {
+                        web.changePasswordForm(aResponse, state, back, contextId, username, DirectoryUnavailableException.USER_MESSAGE);
+                        return;
+                    } catch (AuthenticationException e) {
+                        web.changePasswordForm(aResponse, state, back, contextId, username, "Could not change password");
+                        return;
+                    }
+                    LOG.warn("User {} changed password", username);
+                    // a token stolen before the change must not outlive it, even if the next step fails; the login
+                    // name selects the bind DN, so it identifies the entry even when the uid is not readable yet
+                    loginGeneration = webauthn.service().revokeAfterPasswordChange(knownUid, username);
                     loginSequence = webauthn.service().nextLoginSequence();
-                }
-                if (webauthn.service().wasResetSince(principal.getCanonicalUid(), startSequence)) {
-                    web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
-                    return;
-                }
+                    try {
+                        principal = app.authService().authenticatePrincipal(username, newPassword);
+                    } catch (AuthenticationException | UserMustChangePasswordException e) {
+                        web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
+                        return;
+                    }
+                    if (!principal.getCanonicalUid().equals(knownUid)) {
+                        // the uid was not readable before the change: end what other spellings of the login published
+                        webauthn.service().revokeUserAfterPasswordChange(principal.getCanonicalUid());
+                        loginSequence = webauthn.service().nextLoginSequence();
+                    }
+                    if (webauthn.service().wasResetSince(principal.getCanonicalUid(), startSequence)) {
+                        web.loginForm(aResponse, state, back, contextId, username, "Password changed. Please log in with the new password.");
+                        return;
+                    }
 
-            } else {
-                principal = app.authService().authenticatePrincipal(username, password);
+                } else {
+                    principal = app.authService().authenticatePrincipal(username, password);
+                }
+            } catch (UserMustChangePasswordException e) {
+                LOG.warn("User {} must change password", username);
+                web.changePasswordForm(aResponse, state, back, contextId, username, "User must change password");
+                return;
+            } catch (DirectoryUnavailableException e) {
+                LOG.error("User {} login failed: {}", username, e.getExplanation());
+                form(aResponse, aChangePassword, state, back, contextId, username, DirectoryUnavailableException.USER_MESSAGE);
+                return;
+            } catch (AuthenticationException e) {
+                attempt.failed();
+                LOG.warn("User {} login failed", username);
+                form(aResponse, aChangePassword, state, back, contextId, username, "Authentication failed");
+                return;
             }
-        } catch (UserMustChangePasswordException e) {
-            LOG.warn("User {} must change password", username);
-            web.changePasswordForm(aResponse, state, back, contextId, username, "User must change password");
-            return;
-        } catch (AuthenticationException e) {
-            attempt.failed();
-            LOG.warn("User {} login failed", username);
-            form(aResponse, aChangePassword, state, back, contextId, username, "Authentication failed");
-            return;
-        }
 
-        String uid = principal.getCanonicalUid();
-        EffectivePolicy policy;
-        try {
-            policy = webauthn.resolver().resolve(principal.getGroups(), policyId);
-        } catch (IllegalArgumentException e) {
-            policy = null;
-        }
-        boolean validUid = FileCredentialRepository.isValidUid(uid);
-        boolean known = !validUid || !webauthn.repository().isFailed();
-        boolean usable = validUid && known;
-        UserRecord record = usable ? webauthn.repository().find(uid).orElse(null) : null;
-        boolean eligible = policy != null && AccessChecker.hasEligible(record, policy);
-        boolean grant = record != null && record.enrollmentGrant() != null && record.enrollmentGrant().isUsable(System.currentTimeMillis());
-        MethodSelector.Method method = policy == null ? MethodSelector.Method.DENY
-                : MethodSelector.select(policy, app.otpEnabled(), codeProvided || totpVerified, eligible, usable, known, grant);
+            String uid = principal.getCanonicalUid();
+            EffectivePolicy policy;
+            try {
+                policy = webauthn.resolver().resolve(principal.getGroups(), policyId);
+            } catch (IllegalArgumentException e) {
+                policy = null;
+            }
+            boolean validUid = FileCredentialRepository.isValidUid(uid);
+            boolean known = !validUid || !webauthn.repository().isFailed();
+            boolean usable = validUid && known;
+            UserRecord record = usable ? webauthn.repository().find(uid).orElse(null) : null;
+            boolean eligible = policy != null && AccessChecker.hasEligible(record, policy);
+            boolean grant = record != null && record.enrollmentGrant() != null && record.enrollmentGrant().isUsable(System.currentTimeMillis());
+            MethodSelector.Method method = policy == null ? MethodSelector.Method.DENY
+                    : MethodSelector.select(policy, app.otpEnabled(), codeProvided || totpVerified, eligible, usable, known, grant);
 
-        switch (method) {
-            case DENY -> {
-                attempt.succeeded();
-                if (!known) {
-                    LOG.error("Credential storage is unavailable; login of {} refused", uid);
-                    form(aResponse, false, state, back, contextId, username, "Internal error. Please try again later.");
-                    return;
+            switch (method) {
+                case DENY -> {
+                    attempt.succeeded();
+                    if (!known) {
+                        LOG.error("Credential storage is unavailable; login of {} refused", uid);
+                        form(aResponse, false, state, back, contextId, username, "Internal error. Please try again later.");
+                        return;
+                    }
+                    Audit.log("access_denied_by_policy", "uid", uid, "policyId", policyId, "stage", "login");
+                    form(aResponse, false, state, back, contextId, username, "Access denied by policy");
                 }
-                Audit.log("access_denied_by_policy", "uid", uid, "policyId", policyId, "stage", "login");
-                form(aResponse, false, state, back, contextId, username, "Access denied by policy");
-            }
-            case TOTP -> {
-                if (!totpVerified && !checkCode(username, otp)) {
-                    codeFailed(aResponse, aChangePassword, attempt, state, back, contextId, username);
-                    return;
+                case TOTP -> {
+                    if (!totpVerified && !checkCode(username, otp)) {
+                        codeFailed(aResponse, aChangePassword, attempt, state, back, contextId, username);
+                        return;
+                    }
+                    attempt.succeeded();
+                    issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_TOTP, back, policyId);
                 }
-                attempt.succeeded();
-                issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_TOTP, back, policyId);
-            }
-            case LDAP_ONLY -> {
-                attempt.succeeded();
-                issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_ONLY, back, policyId);
-            }
-            case CODE_REQUIRED -> {
-                attempt.succeeded();
-                form(aResponse, false, state, back, contextId, username,
-                        aChangePassword ? "Password changed. Please log in with your verification code." : "Verification code is empty");
-            }
-            case WEBAUTHN, RECOVERY -> {
-                attempt.succeeded();
-                if (!webauthn.service().beginPreAuth(state, startSequence, PreAuth.create(principal, policyId, back, loginGeneration, loginSequence))) {
-                    web.loginForm(aResponse, state, back, contextId, null, "Your login was interrupted. Please log in again.");
-                    return;
+                case LDAP_ONLY -> {
+                    attempt.succeeded();
+                    issue(aRequest, aResponse, state, startSequence, loginGeneration, loginSequence, principal, AuthenticationMethod.LDAP_ONLY, back, policyId);
                 }
-                LOG.info("User {} passed LDAP, second factor {}", uid, method);
-                aResponse.setStatus(HttpServletResponse.SC_SEE_OTHER);
-                aResponse.setHeader("Location", WebAuthnWeb.AUTH_URL + "/verify");
+                case CODE_REQUIRED -> {
+                    attempt.succeeded();
+                    form(aResponse, false, state, back, contextId, username,
+                            aChangePassword ? "Password changed. Please log in with your verification code." : "Verification code is empty");
+                }
+                case WEBAUTHN, RECOVERY -> {
+                    attempt.succeeded();
+                    if (!webauthn.service().beginPreAuth(state, startSequence, PreAuth.create(principal, policyId, back, loginGeneration, loginSequence))) {
+                        web.loginForm(aResponse, state, back, contextId, null, "Your login was interrupted. Please log in again.");
+                        return;
+                    }
+                    LOG.info("User {} passed LDAP, second factor {}", uid, method);
+                    aResponse.setStatus(HttpServletResponse.SC_SEE_OTHER);
+                    aResponse.setHeader("Location", WebAuthnWeb.AUTH_URL + "/verify");
+                }
             }
         }
     }
@@ -313,15 +326,14 @@ final class WebAuthnLoginFlow {
      * an empty code between two guesses would make guessing unlimited for whoever knows the password.
      */
     private boolean checkCode(String aUsername, String aCode) {
-        String key = LoginNames.normalize(aUsername);
-        if (!RateLimiter.getInstance().beginCode(key)) {
+        if (!RateLimiter.getInstance().beginCode(aUsername)) {
             LOG.warn("Verification code throttled [user:{}]", aUsername);
             return false;
         }
         if (!app.otpService().checkCode(aUsername, parseCode(aCode))) {
             return false;
         }
-        RateLimiter.getInstance().codeAccepted(key);
+        RateLimiter.getInstance().codeAccepted(aUsername);
         return true;
     }
 
@@ -334,10 +346,6 @@ final class WebAuthnLoginFlow {
     }
 
     static String backFromParameter(HttpServletRequest aRequest) {
-        String raw = aRequest.getParameter(WebAuthnWeb.BACK_URL_NAME);
-        if (raw == null || tooLong(raw, MAX_BACK)) {
-            return null;
-        }
-        return BackUrl.normalize(raw).orElse(null);
+        return BackUrl.fromParameter(aRequest.getParameter(WebAuthnWeb.BACK_URL_NAME), MAX_BACK).orElse(null);
     }
 }

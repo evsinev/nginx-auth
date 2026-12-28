@@ -47,15 +47,22 @@ public class OneTimePasswordServiceImpl implements IOneTimePasswordService {
         boolean ok = theGoogleAuthenticator.check_code(secret, aCode, now);
 
         String replayKey = aUsername + ":" + aCode;
-        Long expiresAt = usedCodes.get(replayKey);
-        boolean replayed = expiresAt != null && expiresAt > now;
-
-        boolean accepted = known && ok && !replayed;
-        if (accepted) {
-            usedCodes.put(replayKey, now + REPLAY_TTL_MILLIS);
-        }
+        boolean accepted = known && ok && useOnce(replayKey, now);
         LOG.debug("OTP {} for user {}", accepted ? "accepted" : "rejected", aUsername);
         return accepted;
+    }
+
+    /** Check and mark in one step: of two simultaneous requests with one code only one gets in. */
+    private boolean useOnce(String aReplayKey, long now) {
+        boolean[] first = new boolean[1];
+        usedCodes.compute(aReplayKey, (key, expiresAt) -> {
+            if (expiresAt != null && expiresAt > now) {
+                return expiresAt;
+            }
+            first[0] = true;
+            return now + REPLAY_TTL_MILLIS;
+        });
+        return first[0];
     }
 
     @Override

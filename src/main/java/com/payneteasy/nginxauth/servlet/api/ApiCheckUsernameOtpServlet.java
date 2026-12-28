@@ -58,20 +58,21 @@ public class ApiCheckUsernameOtpServlet extends HttpServlet {
         }
 
         String username = checkRequest.getUsername();
-        RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username);
-        attempt.awaitDelay();
-        if (attempt.denied()) {
-            api.writeError(429, "Too many attempts");
-            return;
-        }
+        try (RateLimiter.Attempt attempt = LoginAttempts.begin(aRequest, username)) {
+            attempt.awaitDelay();
+            if (attempt.denied()) {
+                api.writeError(429, "Too many attempts");
+                return;
+            }
 
-        if (!oneTimePasswordService.checkCode(username, otp)) {
-            attempt.failed();
-            api.writeError(401, "Bad OTP code");
-            return;
-        }
+            if (!oneTimePasswordService.checkCode(username, otp)) {
+                attempt.failed();
+                api.writeError(401, "Bad OTP code");
+                return;
+            }
 
-        attempt.succeeded();
-        api.writeSuccessResponse(username);
+            attempt.succeeded();
+            api.writeSuccessResponse(username);
+        }
     }
 }

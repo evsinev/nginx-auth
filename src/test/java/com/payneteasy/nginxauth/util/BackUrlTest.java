@@ -44,6 +44,27 @@ public class BackUrlTest {
     }
 
     @Test
+    public void rejectsDotSegments() {
+        // Jetty resolves them in a redirect: the first two would become //evil.com
+        for (String uri : new String[]{"/.//evil.com", "/x/..//evil.com", "/../x", "/x/..", "/.", "/%2e%2E//evil.com", "/x/.%2e/y", "/..;a/x"}) {
+            assertFalse(uri, BackUrl.normalize(uri).isPresent());
+            assertFalse(uri, BackUrl.fromParameter(uri, 2048).isPresent());
+            assertEquals(uri, "/", BackUrl.fromRequestUri(uri, 2048));
+        }
+        for (String uri : new String[]{"/a.b/..c/...", "/a//b", "/app?x=/../y", "/"}) {
+            assertEquals(uri, BackUrl.normalize(uri).get());
+        }
+    }
+
+    @Test
+    public void parameterKeepsWhatBrowsersSendRaw() {
+        assertEquals("/srvlog/s?q=a%7Cb%20%7Bx%7D", BackUrl.fromParameter("/srvlog/s?q=a|b {x}", 2048).get());
+        for (String uri : new String[]{null, "", "https://evil.example/", "//evil.example", "app", "/ok\r\nX: y", "/" + "a".repeat(2048)}) {
+            assertFalse(uri, BackUrl.fromParameter(uri, 2048).isPresent());
+        }
+    }
+
+    @Test
     public void rejectsControlCharacters() {
         assertFalse(BackUrl.normalize("/ok\n").isPresent());
         assertFalse(BackUrl.normalize("/ok\t").isPresent());
