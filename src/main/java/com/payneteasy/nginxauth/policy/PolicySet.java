@@ -7,6 +7,8 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonPrimitive;
 import com.payneteasy.nginxauth.ldap.GroupNames;
 
+import javax.naming.NamingException;
+import javax.naming.directory.Attribute;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
 import java.io.IOException;
@@ -116,9 +118,20 @@ public final class PolicySet {
         }
     }
 
-    /** {@link LdapName} accepts a stray comma as an empty part. */
+    /** {@link LdapName} accepts a stray comma as an empty part and {@code cn=ops+uid=} as a pair with an empty value. */
     private static boolean isEmpty(Rdn aRdn) {
-        return aRdn.size() == 0 || String.valueOf(aRdn.getValue()).isEmpty();
+        for (Attribute attribute : Collections.list(aRdn.toAttributes().getAll())) {
+            for (int i = 0; i < attribute.size(); i++) {
+                try {
+                    if (String.valueOf(attribute.get(i)).isEmpty()) {
+                        return true;
+                    }
+                } catch (NamingException e) {
+                    return true;
+                }
+            }
+        }
+        return aRdn.size() == 0;
     }
 
     private static PolicyRule parseRule(JsonObject aRule, String aPath) {
