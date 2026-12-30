@@ -93,7 +93,7 @@
         <dependency>
             <groupId>com.payneteasy.strilog-encoder</groupId>
             <artifactId>strilog-json-encoder-shaded</artifactId>
-            <version>2.0-1</version>
+            <version>2.0-2</version>
             <scope>runtime</scope>
         </dependency>
 
