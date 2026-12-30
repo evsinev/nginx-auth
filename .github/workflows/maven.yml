@@ -22,9 +22,12 @@ jobs:
     - name: Build with Maven
       run: mvn -B package --file pom.xml
     - name: Scan dependencies with OSV
+      # native: read the Maven repositories of pom.xml. The default, deps.dev, does not know the artifacts of
+      # maven.pne.io, and then no package is scanned at all
       uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
       with:
         scan-args: |-
+          --data-source=native
           --recursive
           ./
 
