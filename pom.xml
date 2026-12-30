@@ -30,6 +30,22 @@
         <lombok.version>1.18.48</lombok.version>
     </properties>
 
+    <repositories>
+        <!-- declared first on purpose: repositories of this file are asked before the built-in Central -->
+        <repository>
+            <id>central</id>
+            <url>https://repo.maven.apache.org/maven2</url>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+        <!-- strilog-encoder is not in Central -->
+        <repository>
+            <id>pne</id>
+            <url>https://maven.pne.io</url>
+            <releases><checksumPolicy>fail</checksumPolicy></releases>
+            <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+    </repositories>
+
     <dependencyManagement>
         <dependencies>
             <!-- One Jackson version for the whole family: webauthn-server-core 2.10.0 takes jackson-databind,
@@ -71,6 +87,14 @@
             <groupId>ch.qos.logback</groupId>
             <artifactId>logback-core</artifactId>
             <version>1.6.10</version>
+        </dependency>
+
+        <!-- JSON log encoder, used only when an external logback.xml names it -->
+        <dependency>
+            <groupId>com.payneteasy.strilog-encoder</groupId>
+            <artifactId>strilog-json-encoder-shaded</artifactId>
+            <version>1.0-8</version>
+            <scope>runtime</scope>
         </dependency>
 
         <dependency>

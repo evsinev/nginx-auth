@@ -361,6 +361,35 @@ logged.
 - With `WEBAUTHN_COUNTER_POLICY=reject` a non-increasing signature counter blocks the login.
 - `/nginx-auth/api/check-*` does not do WebAuthn and does not issue sessions.
 
+## JSON logs
+
+The log goes to stdout as text. To change that, pass your own logback config:
+
+```bash
+java -Dlogback.configurationFile=./logback.xml -jar nginx-auth.jar
+```
+
+Write the path with `./` or as an absolute one: a bare `logback.xml` is found inside the jar first.
+[strilog-encoder](https://github.com/evsinev/strilog-encoder) is included and writes one JSON object per line:
+
+```xml
+<configuration>
+    <property scope="context" name="app-name"     value="nginx-auth"   />
+    <property scope="context" name="app-instance" value="nginx-auth-1" />
+
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="com.payneteasy.strilog.encoder.json.JsonEncoder"/>
+    </appender>
+
+    <!-- library messages may carry request details; keep them at WARN -->
+    <logger name="com.yubico" level="warn" />
+
+    <root level="info">
+        <appender-ref ref="STDOUT" />
+    </root>
+</configuration>
+```
+
 ## Environment variables
 
 | Name                       | Default value              | Description                      |
